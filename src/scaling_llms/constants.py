@@ -49,11 +49,13 @@ class MetricCategories:
 class CheckpointFileNames:
     best_ckpt: str = "best.pt"
     last_ckpt: str = "latest.pt"
+    trapezoidal_ckpt: str = "trapezoidal.pt"
 
     def as_list(self) -> list[str]:
         return [
             self.best_ckpt,
             self.last_ckpt,
+            self.trapezoidal_ckpt,
         ]
 
 

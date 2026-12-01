@@ -27,7 +27,7 @@ from scaling_llms.registries import (
 from scaling_llms.tracking.run import Run
 from scaling_llms.trainer import Trainer, TrainerConfig
 from scaling_llms.utils.io import load_module_from_path
-from scaling_llms.utils.lr_schedulers import make_lr_scheduler
+from scaling_llms.lr_schedulers import make_lr_scheduler
 from scaling_llms.utils.training import make_adamw_optimizer, set_determinism
 
 # =============================================================================
@@ -104,7 +104,7 @@ def build_trainer(
         num_steps=cfg.num_steps,
         warmup_steps=cfg.warmup_steps,
         min_lr_ratio=cfg.min_lr_ratio,
-        decay_fraction=cfg.decay_fraction,
+        decay_steps=cfg.decay_steps,
     )
 
     # 5. Trainer
@@ -781,74 +781,17 @@ class ExperimentConfig:
 # TODO: 
 # -------------------------------------------------------------------------------------
 class ExperimentManager:
-    def __init__(self, *, run_registry: RunRegistry) -> None:
-        self.run_registry = run_registry
 
     def delete_experiment(self, exp_name: str, confirm: bool = True) -> None:
-        if confirm:
-            response = input(
-                f"Are you sure you want to delete experiment '{exp_name}' and all its runs? "
-                "Type 'y' or 'yes' to confirm: "
-            )
-            if response.strip().lower() not in ("y", "yes"):
-                print("Deletion cancelled.")
-                return
-
-        runs_df = self.get_experiment_runs(exp_name)
-        for run_name in runs_df["run_name"].tolist():
-            self.run_registry.delete_run(
-                RunIdentity(exp_name, run_name),
-                confirm=False,
-            )
+        ...
 
     def delete_run(self, exp_name: str, run_name: str, confirm: bool = True) -> None:
-        self.run_registry.delete_run(
-            RunIdentity(exp_name, run_name),
-            confirm=confirm,
-        )
+        ...
 
     def get_experiment_runs(self, exp_name: str) -> pd.DataFrame:
-        return self.run_registry.get_runs_as_df(exp_name)
+        ...
 
     def list_experiments(self) -> list[str]:
-        runs_df = self.run_registry.get_runs_as_df()
-        if "experiment_name" not in runs_df.columns:
-            return []
-        return sorted(runs_df["experiment_name"].dropna().unique().tolist())
-
-    # def delete_experiment(self, experiment_name: str) -> None:
-    #     self.execute(
-    #         f"DELETE FROM {self.table_name} WHERE experiment_name=:experiment_name",
-    #         {"experiment_name": experiment_name},
-    #     )
-
-
-    # def get_experiment_dir(self, experiment_name: str) -> Path:
-    #     # TODO: validation?
-    #     return self.artifacts.root / experiment_name
-
-
-    # def get_git_commit(self, identity: RunIdentity) -> str | None:
-    #     return self.metadata.get_git_commit(identity)
-
-    # def set_status(self, identity: RunIdentity, status: RunStatus) -> None:
-    #     self._set_status_value(identity, status.value)
-
-    # def _set_status_value(self, identity: RunIdentity, status_value: str) -> None:
-    #     self.metadata.set_status_value(identity, status_value)
+        ...
 
     
-    # def delete_experiment(self, experiment_name: str, confirm: bool = True) -> None:
-    #     self.get_experiment_dir(experiment_name)
-
-    #     if confirm:
-    #         response = input(
-    #             f"Are you sure you want to delete experiment '{experiment_name}'? "
-    #             "Type 'y' or 'yes' to confirm: "
-    #         )
-    #         if response.strip().lower() not in ("y", "yes"):
-    #             print("Deletion cancelled.")
-    #             return
-
-    #     self.artifacts.delete_experiment_dir(experiment_name)
-    #     self.metadata.delete_experiment(experiment_name)

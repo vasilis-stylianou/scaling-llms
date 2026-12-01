@@ -88,10 +88,16 @@ class CheckpointManager:
 
         ckpt = {
             CHECKPOINT_KEYS.model: self.model.state_dict(),
-            CHECKPOINT_KEYS.optimizer: self.optimizer.state_dict() if self.optimizer is not None else None,
-            CHECKPOINT_KEYS.scaler: self.scaler.state_dict() if (self.scaler is not None and self.scaler.is_enabled()) else None,
-            CHECKPOINT_KEYS.lr_scheduler: self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None,
             CHECKPOINT_KEYS.trainer_state: trainer_state,  # Trainer state dict
+            CHECKPOINT_KEYS.optimizer: (
+                self.optimizer.state_dict() if self.optimizer is not None else None
+            ),
+            CHECKPOINT_KEYS.scaler: (
+                self.scaler.state_dict() if (self.scaler is not None and self.scaler.is_enabled()) else None
+            ),
+            CHECKPOINT_KEYS.lr_scheduler: (
+                self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None
+            ),
         }
         
         torch.save(ckpt, ckpt_path)

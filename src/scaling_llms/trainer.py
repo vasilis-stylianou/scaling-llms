@@ -19,7 +19,7 @@ from scaling_llms.distributed import (
 )
 from scaling_llms.tracking import Run
 from scaling_llms.utils.config import BaseJsonConfig
-from scaling_llms.utils.lr_schedulers import LRSchedule
+from scaling_llms.lr_schedulers import LRSchedule
 from scaling_llms.utils.training import (
     compute_grad_zero_frac,
     compute_grad_norm,
@@ -61,7 +61,7 @@ class TrainerConfig(BaseJsonConfig):
     lr_schedule: str | None = None  # "none", "cosine", "linear", "trapezoidal"
     warmup_steps: int = 0
     min_lr_ratio: float = 0.0
-    decay_fraction: float = 0.0  # only used for "trapezoidal"
+    decay_steps: int | None = None  # only used for "trapezoidal"
 
     # Trackers / Logging
     enable_tb: bool = False
@@ -71,6 +71,7 @@ class TrainerConfig(BaseJsonConfig):
     ckpt_log_freq: int = -1
     keep_last_n: int | None = 3
     best_eval_nll_tol: float = 1e-4
+    ckpt_at_stable_end: bool | None = None  # if True, also save a checkpoint at the end of stable LR (trapezoidal schedule only)
 
     # Timer
     enable_cuda_timer: bool = False
@@ -155,12 +156,15 @@ class TrainerConfig(BaseJsonConfig):
         if not (0.0 <= self.min_lr_ratio <= 1.0):
             raise ValueError(f"min_lr_ratio must be in [0,1]; got {self.min_lr_ratio}")
 
-        if self.lr_schedule == LRSchedule.trapezoidal:
-            if not (0.0 < self.decay_fraction <= 1.0):
+        if self.lr_schedule == LRSchedule.TRAPEZOIDAL:
+            if self.decay_steps is None:
+                raise ValueError("decay_steps must be set for trapezoidal schedule")
+
+            decay_steps = int(self.decay_steps)
+            if not (0 < decay_steps <= self.num_steps):
                 raise ValueError(
-                    f"decay_fraction must be in (0, 1] for trapezoidal; got {self.decay_fraction}"
+                    f"decay_steps must be in (0, num_steps] for trapezoidal; got {decay_steps}"
                 )
-            decay_steps = int(round(self.decay_fraction * self.num_steps))
             if self.warmup_steps + decay_steps > self.num_steps:
                 raise ValueError(
                     f"warmup_steps ({self.warmup_steps}) + decay_steps ({decay_steps}) "
@@ -168,8 +172,18 @@ class TrainerConfig(BaseJsonConfig):
                 )
 
         # If schedule is none, min_lr_ratio doesn't matter.
-        if self.lr_schedule == LRSchedule.none:
+        if self.lr_schedule == LRSchedule.NONE:
             self.min_lr_ratio = 1.0
+
+        # Default to saving a checkpoint at the end of stable LR for trapezoidal schedule
+        if self.ckpt_at_stable_end is None:
+            self.ckpt_at_stable_end = self.lr_schedule == LRSchedule.TRAPEZOIDAL
+
+    @property
+    def decay_start_step(self) -> int | None:
+        if self.lr_schedule != LRSchedule.TRAPEZOIDAL or self.decay_steps is None:
+            return None
+        return self.num_steps - int(self.decay_steps)
 
     @classmethod
     def _postprocess_loaded_data(cls, data: dict[str, Any]) -> dict[str, Any]:
@@ -319,7 +333,6 @@ class Trainer:
         for _ in range(remaining_steps):
             # Optimize
             train_metrics = self.optimizer_step()
-
             if train_metrics and self._console_logging_enabled:
                 self.logger.log_train_step(
                     step=self.step_idx,
@@ -332,67 +345,57 @@ class Trainer:
                     level=logging.INFO,
                 )
 
-            # Evaluation 
+            # Did optimazation step idx has reached the end of the stable phase?
+            is_trapezoidal_ckpt_step = (
+                self.cfg.ckpt_at_stable_end
+                and self.cfg.decay_start_step is not None
+                and (self.step_idx == self.cfg.decay_start_step - 1)
+            )
+
+            # Evaluation
             if (
                 (self.eval_dl is not None)
-                and (self.cfg.eval_log_freq > 0)
                 and (
                     (
-                        self.step_idx % self.cfg.eval_log_freq == 0
-                    )  # regular eval interval
-                    or (
-                        self.step_idx == target_total - 1
-                    )  # always eval at the last step
+                        (self.cfg.eval_log_freq > 0)
+                        and (
+                            (
+                                self.step_idx % self.cfg.eval_log_freq == 0
+                            )  # regular eval interval
+                            or (
+                                self.step_idx == target_total - 1
+                            )  # always eval at the last step
+                        )
+                    )
+                    or is_trapezoidal_ckpt_step
+                    # for trapezoidal lr schedule  
                 )
             ):
-                # All-reduce eval metrics across GPUs (no-op single GPU)
-                eval_metrics = self.evaluate(self.eval_dl)
+                self._run_eval_cycle()
 
-                # Logging and Checkpointing (main process only)
-                ## Log eval metrics to trackers, if enabled
-                if self._tracking_enabled:
-                    self._log_metrics({METRIC_CATS.eval: eval_metrics})
-
-                ## Report eval metrics to console
-                if self._console_logging_enabled:
-                    self.logger.log_eval_step(
-                        step=self.step_idx,
-                        nll=eval_metrics["nll"],
-                        ppl=eval_metrics["ppl"],
-                        tokens=eval_metrics["tokens"],
-                    )
-
-                ## Check for new best checkpoint based on eval nll improvement beyond tolerance threshold
-                if (self._checkpointing_enabled) and (
-                    eval_metrics["nll"]
-                    < self.best_eval_nll - self.cfg.best_eval_nll_tol
-                ):
-                    if self._console_logging_enabled:
-                        self.logger.log_checkpoint(
-                            f"New best checkpoint at step {self.step_idx}"
-                        )
-                    self.best_eval_nll = eval_metrics["nll"]
-                    self.best_step_idx = self.step_idx
-                    self.save_checkpoint(
-                        CKPT_FILES.best_ckpt,
-                        offset_step_idx=1,
-                        log_step_idx=self.step_idx,
-                    )
-                    # NOTE: resuming from this checkpoint should start at the next optimization step
-
-            # Checkpoint
+            # Checkpointing
+            ## Step-wise
             if (
                 self._checkpointing_enabled
                 and (self.cfg.ckpt_log_freq > 0)
                 and (self.step_idx > 0)  # Avoid saving checkpoint at step_idx=0
                 and (self.step_idx % self.cfg.ckpt_log_freq == 0)
             ):
-                ckpt_name = f"step_{self.step_idx}.pt"
                 self.save_checkpoint(
-                    ckpt_name, offset_step_idx=1, log_step_idx=self.step_idx
+                    f"step_{self.step_idx}.pt", 
+                    resume_step_idx=self.step_idx+1, 
+                    log_step_idx=self.step_idx
                 )
                 # NOTE: resuming from this checkpoint should start at the next optimization step
 
+            ## Only for Trapezoidal LR Schedule: checkpoint after the last step of the stable phase 
+            if self._checkpointing_enabled and is_trapezoidal_ckpt_step:
+                self.save_checkpoint(
+                    CKPT_FILES.trapezoidal_ckpt,
+                    resume_step_idx=self.cfg.decay_start_step,
+                    log_step_idx=self.step_idx,
+                )
+                
             # Update LR
             if self.lr_scheduler is not None:
                 self.lr_scheduler.step()
@@ -403,8 +406,11 @@ class Trainer:
         # POST-TRAINING LOGGING
         # Always save a final checkpoint at the end of training if checkpointing is enabled
         if self._checkpointing_enabled and (self.cfg.ckpt_log_freq > 0):
-            self.save_checkpoint(CKPT_FILES.last_ckpt, log_step_idx=self.step_idx - 1)
-            # NOTE: no need to offset step_idx for the final checkpoint since it's already been advanced
+            self.save_checkpoint(
+                CKPT_FILES.last_ckpt, 
+                resume_step_idx=self.step_idx, 
+                log_step_idx=self.step_idx - 1
+            )
 
     @torch.no_grad()
     def evaluate(self, eval_dl) -> dict[str, Any]:
@@ -440,7 +446,7 @@ class Trainer:
     def save_checkpoint(
         self,
         name: str,
-        offset_step_idx: int = 0,
+        resume_step_idx: int | None = None,
         log_step_idx: int | None = None,
     ) -> Path:
         if self.ckpt_manager is None:
@@ -450,7 +456,11 @@ class Trainer:
             )
 
         trainer_state = self.state_dict()
-        trainer_state["step_idx"] += offset_step_idx
+
+        if resume_step_idx is not None:
+            # Use provided resume_step_idx for the checkpoint's step index, 
+            # instead of the current trainer state step_idx.
+            trainer_state["step_idx"] = int(resume_step_idx)
 
         return self.ckpt_manager.save(trainer_state, name, log_step_idx=log_step_idx)
 
@@ -607,8 +617,8 @@ class Trainer:
 
         return cat2metrics.get(METRIC_CATS.train, {})
 
-    # --- INTERNALS ---
-    # LOGGING METHODS
+    # --- PRIVATE METHODS ---
+    # LOGGING/TRACKING
     def _log_metrics(self, cat2metrics, step=None):
         if not self._tracking_enabled:
             return
@@ -622,6 +632,47 @@ class Trainer:
         # Log metrics to TensorBoard if enabled
         if self.cfg.enable_tb:
             self.run.log_tb(cat2metrics, step)
+
+    def _run_eval_cycle(self) -> dict[str, Any]:
+        if self.eval_dl is None:
+            raise RuntimeError("Cannot evaluate because Trainer.eval_dl is None")
+
+        # All-reduce eval metrics across GPUs (no-op single GPU)
+        eval_metrics = self.evaluate(self.eval_dl)
+
+        # Logging and Checkpointing (main process only)
+        ## Log eval metrics to trackers, if enabled
+        if self._tracking_enabled:
+            self._log_metrics({METRIC_CATS.eval: eval_metrics})
+
+        ## Report eval metrics to console
+        if self._console_logging_enabled:
+            self.logger.log_eval_step(
+                step=self.step_idx,
+                nll=eval_metrics["nll"],
+                ppl=eval_metrics["ppl"],
+                tokens=eval_metrics["tokens"],
+            )
+
+        ## Check for new best checkpoint based on eval nll improvement beyond tolerance threshold
+        if (self._checkpointing_enabled) and (
+            eval_metrics["nll"]
+            < self.best_eval_nll - self.cfg.best_eval_nll_tol
+        ):
+            if self._console_logging_enabled:
+                self.logger.log_checkpoint(
+                    f"New best checkpoint at step {self.step_idx}"
+                )
+            self.best_eval_nll = eval_metrics["nll"]
+            self.best_step_idx = self.step_idx
+            self.save_checkpoint(
+                CKPT_FILES.best_ckpt,
+                resume_step_idx=self.step_idx+1,
+                log_step_idx=self.step_idx,
+            )
+            # NOTE: resuming from this checkpoint should start at the next optimization step
+
+        return eval_metrics
 
     # POST-STEP PROCESSING METHODS
     def _reduce_step_metrics(
@@ -715,6 +766,7 @@ class Trainer:
             "lr": float(self.optimizer.param_groups[0]["lr"]),
         }
 
+    # INIT HELPERS 
     def _create_ckpt_manager(self):
         """
         Attach ckpt manager to the active run's checkpoint dir
