@@ -4,7 +4,7 @@ CheckpointManager: Centralized checkpoint save/load logic.
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 import torch
 from dataclasses import dataclass
 
@@ -19,8 +19,9 @@ class CheckpointStateKeys:
     model: str = "model"
     optimizer: str = "optimizer"
     scaler: str = "scaler"
-    lr_scheduler: str = "lr_scheduler"
     trainer_state: str = "trainer"
+    # NOTE: checkpoints written before StepLRSchedule also carry an "lr_scheduler"
+    # entry. It is ignored on load: the LR is derived from trainer step_idx.
 
 CHECKPOINT_KEYS = CheckpointStateKeys()
 
@@ -28,17 +29,21 @@ CHECKPOINT_KEYS = CheckpointStateKeys()
 class CheckpointManager:
     """
     Manages checkpoint save/load for training state.
-    
-    Stores references to training objects (model, optimizer, scaler, scheduler)
+
+    Stores references to training objects (model, optimizer, scaler)
     and handles checkpoint save/load operations.
-    
+
     Handles:
-    - Saving model, optimizer, scaler, scheduler, and step counters
+    - Saving model, optimizer, scaler, and trainer state (step counters)
     - Loading and resuming from checkpoints
     - Checkpoint naming conventions (latest, best, step_<N>)
+    - Keeping only the last `keep_last_n` step_<N>.pt files, except steps in
+      `protected_steps`, which are never deleted
+
+    The LR schedule is not saved: it is a pure function of trainer step_idx.
     """
-    
-    _STEP_CKPT_PATTERN = re.compile(r"^step_(\d+)\.pt$")
+
+    _STEP_CKPT_PATTERN = re.compile(r"^step_(\d+)\.pt$")  # matches CKPT_FILES.step_ckpt(step)
 
     def __init__(
         self,
@@ -46,21 +51,21 @@ class CheckpointManager:
         model: torch.nn.Module,
         optimizer: torch.optim.Optimizer | None = None,
         scaler: Any = None,  # GradScaler
-        lr_scheduler: Any = None,  # LambdaLR | None
         device: str | torch.device | None = None,
         keep_last_n: int | None = None,
+        protected_steps: Iterable[int] = (),
     ):
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        
+
         # Store references (not copies) to training objects
         self.model = model
         self.optimizer = optimizer
         self.scaler = scaler
-        self.lr_scheduler = lr_scheduler
 
         self.device = torch.device(device) if device is not None else None
         self.keep_last_n = keep_last_n
+        self.protected_steps = frozenset(int(s) for s in protected_steps)
 
         # Init Logger
         self.logger = BaseLogger(name="CheckpointManager", level=logging.INFO)
@@ -76,22 +81,32 @@ class CheckpointManager:
         Save checkpoint with model, optimizer, and trainer state.
         
         Args:
-            trainer_state: Dictionary with trainer state (e.g., step_idx, tokens_seen_total)
+            trainer_state: Dictionary with trainer state (e.g., step_idx, tokens_seen_total).
+                Its step_idx is the step a resumed run starts at.
             name: Checkpoint filename (e.g., "latest.pt", "best.pt", "step_1000.pt")
-        
+            log_step_idx: The step being reported in logs (the last completed
+                optimization step); defaults to trainer_state["step_idx"].
+
         Returns:
             Path to the saved checkpoint
-        """    
+        """
         ckpt_path = self.checkpoint_dir / name
-        log_step_idx = log_step_idx or trainer_state.get("step_idx") # logging step_idx might be diff from trainer_state step_idx
-        self.logger.info(f"[save] Saving checkpoint at step {log_step_idx} to {ckpt_path}")
+        resume_step_idx = trainer_state.get("step_idx")
+        if log_step_idx is None:
+            log_step_idx = resume_step_idx
+        self.logger.info(
+            f"[save] {name}: after step {log_step_idx}, resumes at step {resume_step_idx} -> {ckpt_path}"
+        )
 
         ckpt = {
             CHECKPOINT_KEYS.model: self.model.state_dict(),
-            CHECKPOINT_KEYS.optimizer: self.optimizer.state_dict() if self.optimizer is not None else None,
-            CHECKPOINT_KEYS.scaler: self.scaler.state_dict() if (self.scaler is not None and self.scaler.is_enabled()) else None,
-            CHECKPOINT_KEYS.lr_scheduler: self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None,
             CHECKPOINT_KEYS.trainer_state: trainer_state,  # Trainer state dict
+            CHECKPOINT_KEYS.optimizer: (
+                self.optimizer.state_dict() if self.optimizer is not None else None
+            ),
+            CHECKPOINT_KEYS.scaler: (
+                self.scaler.state_dict() if (self.scaler is not None and self.scaler.is_enabled()) else None
+            ),
         }
         
         torch.save(ckpt, ckpt_path)
@@ -102,11 +117,11 @@ class CheckpointManager:
         return ckpt_path
 
     def _cleanup_old_step_checkpoints(self) -> None:
-        """Delete oldest step_*.pt checkpoints, keeping only the last N."""
+        """Delete oldest step_*.pt checkpoints, keeping only the last N (protected steps never count or go)."""
         step_ckpts: list[tuple[int, Path]] = []
         for p in self.checkpoint_dir.iterdir():
             m = self._STEP_CKPT_PATTERN.match(p.name)
-            if m:
+            if m and int(m.group(1)) not in self.protected_steps:
                 step_ckpts.append((int(m.group(1)), p))
 
         step_ckpts.sort(key=lambda x: x[0])
@@ -123,8 +138,9 @@ class CheckpointManager:
         weights_only: bool = False,
     ) -> dict[str, Any]:
         """
-        Load checkpoint and restore model/optimizer/scaler/scheduler in-place,
-        ensuring everything ends up on `device`.
+        Load checkpoint and restore model/optimizer/scaler in-place,
+        ensuring everything ends up on `device`. (No LR scheduler state: the LR
+        is derived from the returned trainer step_idx.)
 
         Returns:
             trainer_state dict
@@ -144,7 +160,7 @@ class CheckpointManager:
             self.model.to(device)
         
         if weights_only:
-            self.logger.info("[load] weights_only=True: skipping optimizer/scaler/scheduler and trainer_state.")
+            self.logger.info("[load] weights_only=True: skipping optimizer/scaler and trainer_state.")
             return {}
     
         # 3) Optimizer
@@ -173,11 +189,6 @@ class CheckpointManager:
                     self.scaler.load_state_dict(sd)
                 except Exception:
                     pass
-
-        # 5) LR scheduler
-        if self.lr_scheduler is not None and ckpt.get(CHECKPOINT_KEYS.lr_scheduler) is not None:
-            self.logger.info("[load] Loading lr_scheduler state...")
-            self.lr_scheduler.load_state_dict(ckpt[CHECKPOINT_KEYS.lr_scheduler])
 
         self.logger.info("[load] Done. Returning trainer state.")
         

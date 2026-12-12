@@ -56,6 +56,7 @@ class LoadedConfig:
     run_registry: MakeRunRegistryConfig
     dataset_registry: MakeDatasetRegistryConfig
     cleanup_after_sync: bool = False
+    push_metrics_on_eval: bool = False
 
 
 def _load_config(config_path: Path) -> LoadedConfig:
@@ -100,6 +101,10 @@ def _load_config(config_path: Path) -> LoadedConfig:
     if not isinstance(cleanup_after_sync, bool):
         raise ValueError("cleanup_after_sync must be a boolean")
 
+    push_metrics_on_eval = data.get("push_metrics_on_eval", False)
+    if not isinstance(push_metrics_on_eval, bool):
+        raise ValueError("push_metrics_on_eval must be a boolean")
+
     return LoadedConfig(
         experiment=ExperimentConfig.load_from_file(
             experiment_config_path.strip()
@@ -115,6 +120,7 @@ def _load_config(config_path: Path) -> LoadedConfig:
             env_var_name=database_url_env_name,
         ),
         cleanup_after_sync=cleanup_after_sync,
+        push_metrics_on_eval=push_metrics_on_eval,
     )
 
 
@@ -126,6 +132,7 @@ def run_experiments(
     run_registry_cfg: MakeRunRegistryConfig,
     dataset_registry_cfg: MakeDatasetRegistryConfig,
     cleanup_after_sync: bool = False,
+    push_metrics_on_eval: bool = False,
 ) -> None:
     setup_console_logging()
     
@@ -134,6 +141,7 @@ def run_experiments(
         logger = BaseLogger("run_experiments")
 
     run_registry = make_run_registry(run_registry_cfg)
+    run_registry.push_metrics_on_eval = push_metrics_on_eval
     dataset_registry = make_dataset_registry(dataset_registry_cfg)
     exp_runner = ExperimentRunner(
         exp_name=exp_cfg.experiment_name,
@@ -182,6 +190,7 @@ def main() -> None:
             run_registry_cfg=cfg.run_registry,
             dataset_registry_cfg=cfg.dataset_registry,
             cleanup_after_sync=cfg.cleanup_after_sync,
+            push_metrics_on_eval=cfg.push_metrics_on_eval,
         )
     finally:
         ddp_cleanup()

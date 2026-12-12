@@ -58,7 +58,6 @@ CONSTANT_TRAINER_ARGS = dict(
     grad_clip_norm=1.0,
     device="auto",
     use_compile=False,
-    local_rank=0,
     seed=42, # same seed for all runs
     iter_mode="infinite",
     lr_schedule=None,

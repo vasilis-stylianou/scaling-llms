@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -350,11 +352,14 @@ def test_gpt_forward_pass_inference(gpt_cfg, gpt_model):
     idx = torch.randint(0, gpt_cfg.vocab_size, (B, T))
 
     # Should return logits for only the LAST token (optimization)
-    out = gpt_model(idx)
+    logits = gpt_model.forward_inference(idx)
 
-    assert out.loss is None
     # Expected: (B, 1, Vocab)
-    assert out.logits.shape == (B, 1, gpt_cfg.vocab_size)
+    assert logits.shape == (B, 1, gpt_cfg.vocab_size)
+
+    # Same as the last position of the full training forward pass
+    full = gpt_model(idx, torch.zeros_like(idx)).logits
+    assert torch.allclose(logits, full[:, [-1], :], atol=1e-6)
 
 
 def test_gpt_forward_pass_training(gpt_cfg, gpt_model):
@@ -370,10 +375,14 @@ def test_gpt_forward_pass_training(gpt_cfg, gpt_model):
     assert out.logits.shape == (B, T, gpt_cfg.vocab_size)
 
 
-def test_gpt_weight_tying(gpt_model):
+def test_gpt_weight_tying(gpt_cfg):
     """Test 3: Are embeddings and head weights the same object?"""
+    # Tying is opt-in (tied_embeddings defaults to False)
+    cfg = replace(gpt_cfg, tied_embeddings=True)
+    model = GPTModel(cfg)
+
     # Pointers should be identical
-    assert gpt_model.transformer.wte.weight is gpt_model.lm_head.weight
+    assert model.transformer.wte.weight is model.lm_head.weight
 
 
 def test_gpt_can_disable_weight_tying():
@@ -395,7 +404,10 @@ def test_gpt_forward_rejects_sequence_longer_than_config():
     idx = torch.randint(0, cfg.vocab_size, (2, 9))
 
     with pytest.raises(AssertionError, match="exceeds configured seq_len"):
-        model(idx)
+        model(idx, idx)
+
+    with pytest.raises(AssertionError, match="exceeds configured seq_len"):
+        model.forward_inference(idx)
 
 
 def test_gpt_rotary_has_no_absolute_pos_embedding_and_runs():

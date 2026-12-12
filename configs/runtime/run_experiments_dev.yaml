@@ -3,6 +3,10 @@ cleanup_after_sync: false
 # don't delete local artifacts after each run syncs, 
 # since we might want to inspect them when working in dev mode
 
+push_metrics_on_eval: true
+# upload each run's metrics/ to R2 after every eval, so a run can be followed
+# with StepMetricsReader(refresh=True) while it trains
+
 registries:
   database_url_env_name: DATABASE_URL
   runs:
@@ -13,6 +17,10 @@ registries:
       remote_rclone_name: r2
       remote_artifacts_root: scaling-llms/dev/runs
       global_args: ["--s3-no-check-bucket"]
+      # copy --update instead of sync: a run that is still training (or crashed) has
+      # only metrics/ in R2, and sync would delete the local checkpoints on resume
+      pull_mode: copy
+      pull_args: ["--update"]
 
   datasets:
     artifacts_root: /workspace/artifacts/dev/datasets

@@ -43,3 +43,7 @@ pytest = ">=9.0.2,<10.0.0"
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
+
+[tool.ruff.lint.flake8-comprehensions]
+# Allow dict(key=value) style for config kwargs bundles (e.g. DATASET_KWARGS)
+allow-dict-calls-with-keyword-arguments = true

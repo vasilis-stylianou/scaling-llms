@@ -22,7 +22,9 @@ from scaling_llms.registries.datasets.schema import (
     DATASET_IDENTITY_COLS,
     make_datasets_table_spec,
 )
-from scaling_llms.tracking import METRIC_SCHEMA
+from scaling_llms.registries.core.artifacts_sync import ArtifactsSyncHooks
+from scaling_llms.registries.runs.artifacts import RunArtifactsDir
+from scaling_llms.tracking import METRIC_SCHEMA, Run
 
 
 @pytest.fixture
@@ -190,6 +192,44 @@ def test_run_logging(
 
     logged_metadata = json.loads(metadata_path.read_text())
     assert logged_metadata == metadata, "Logged metadata does not match expected metadata"
+
+
+def test_run_push_metrics_never_raises(tmp_path: Path) -> None:
+    run = Run(RunArtifactsDir(tmp_path / "run"))
+    run.push_metrics()  # no upload fn set: no-op
+
+    def failing_push():
+        raise RuntimeError("network down")
+
+    run.set_metrics_push_fn(failing_push)
+    run.push_metrics()  # logged, not raised
+
+
+class _RecordingSyncHooks(ArtifactsSyncHooks):
+    def __init__(self) -> None:
+        self.pushed: list[Path] = []
+
+    def push_local_to_remote(self, relative_artifacts_path: str | Path) -> None:
+        self.pushed.append(Path(relative_artifacts_path))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_managed_run_attaches_metrics_push_when_enabled(
+    run_registry: RunRegistry,
+    run_identity: RunIdentity,
+    enabled: bool,
+) -> None:
+    hooks = _RecordingSyncHooks()
+    run_registry.artifacts.sync_hooks = hooks
+    run_registry.push_metrics_on_eval = enabled
+
+    with run_registry.managed_run(run_identity) as run:
+        run.push_metrics()
+        rel_root = run_registry.artifacts.get_relative_path(run.root)
+
+    # mid-run push (metrics/ only) when enabled, then the usual end-of-run push of the whole run
+    expected = [rel_root / "metrics", rel_root] if enabled else [rel_root]
+    assert hooks.pushed == expected
 
 
 # ============================================================
@@ -362,7 +402,6 @@ def test_checkpoint_manager_save_load(
         model1,
         optimizer=None,
         scaler=None,
-        lr_scheduler=None,
     )
     trainer_state = {"step_idx": 10, "tokens_seen_total": 10000}
     ckpt_path = ckpt_manager.save(trainer_state=trainer_state, name="test_ckpt.pt")

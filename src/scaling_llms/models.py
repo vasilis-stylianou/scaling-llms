@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field as dc_field
+from enum import StrEnum
 import math
 import torch
 import torch.nn as nn
@@ -39,6 +40,21 @@ Key properties:
 # -------------------------
 # MODEL CONFIGS
 # -------------------------
+class MLPType(StrEnum):
+    STANDARD_GELU = "standard_gelu"
+    STANDARD_SILU = "standard_silu"
+    GEGLU = "geglu"
+    SWIGLU = "swiglu"
+
+class NormType(StrEnum):
+    LAYERNORM = "layernorm"
+    RMSNORM = "rmsnorm"
+
+class PosEnc(StrEnum):
+    ABSOLUTE = "absolute"
+    ROTARY = "rotary"
+
+
 MLP_TYPE2CLASS_ACTIVATION = {
     "standard_gelu": ("mlp", "gelu"),
     "standard_silu": ("mlp", "silu"),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -121,6 +122,12 @@ class RCloneArtifactsSyncHooks(ArtifactsSyncHooks):
         return command
 
     def _remote_exists(self, remote_path: str) -> bool:
+        """
+        Whether anything is stored at remote_path. Bucket remotes (S3, R2) have no real
+        directories: listing a missing path succeeds with an empty list, so an empty listing
+        counts as missing. Otherwise pulling a run that was never pushed (e.g. a cancelled one)
+        would `rclone sync` nothing over the local copy and delete it.
+        """
         command = [
             self.rclone_executable,
             "lsjson",
@@ -131,8 +138,7 @@ class RCloneArtifactsSyncHooks(ArtifactsSyncHooks):
             *self.global_args,
         ]
         try:
-            subprocess.run(command, check=True, text=True, capture_output=True)
-            return True
+            result = subprocess.run(command, check=True, text=True, capture_output=True)
         except subprocess.CalledProcessError as exc:
             details = ((exc.stderr or "").strip() or (exc.stdout or "").strip()).lower()
             if (
@@ -144,6 +150,7 @@ class RCloneArtifactsSyncHooks(ArtifactsSyncHooks):
             raise RuntimeError(
                 f"rclone existence check failed: {' '.join(command)}\n{details}"
             ) from exc
+        return bool(json.loads(result.stdout or "[]"))
 
     def _sync_local_to_remote(self, local_artifacts_path: Path, remote_path: str) -> None:
         src = Path(local_artifacts_path).expanduser().resolve()

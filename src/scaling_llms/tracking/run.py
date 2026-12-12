@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from scaling_llms.constants import METRIC_CATS
 from scaling_llms.registries.runs.artifacts import RunArtifactsDir
@@ -50,6 +50,10 @@ class Run:
         self._metrics_tracker_dict: TrackerDict | None = None
         self._tb_tracker_dict: TrackerDict | None = None
 
+        # Uploads metrics/ to remote storage mid-run; set by RunRegistry.managed_run
+        # when enabled. Run itself only touches local disk.
+        self._metrics_push_fn: Callable[[], None] | None = None
+
     # ---- lifecycle ----
     def start(self, resume: bool = False) -> None:
         self._get_metrics_trackers()
@@ -74,6 +78,20 @@ class Run:
         tracker_dict = self._get_metrics_trackers()
         for cat, metrics in cat2metrics.items():
             tracker_dict[cat].log_metrics(step, metrics)
+
+    # ---- mid-run upload ----
+    def set_metrics_push_fn(self, push_fn: Callable[[], None] | None) -> None:
+        self._metrics_push_fn = push_fn
+
+    def push_metrics(self) -> None:
+        """Upload metrics/ now, if an upload function was set. Never raises:
+        a failed upload must not end the run (the end-of-run upload still happens)."""
+        if self._metrics_push_fn is None:
+            return
+        try:
+            self._metrics_push_fn()
+        except Exception as exc:
+            self.logger.warning("[metrics] mid-run upload failed: %s", exc)
 
     def log_tb(self, cat2metrics: dict[str, dict[str, float]], step: int) -> None:
         tracker_dict = self._get_tb_trackers()

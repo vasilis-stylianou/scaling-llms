@@ -50,6 +50,10 @@ class CheckpointFileNames:
     best_ckpt: str = "best.pt"
     last_ckpt: str = "latest.pt"
 
+    def step_ckpt(self, step: int) -> str:
+        """Checkpoint saved after optimization step `step`; resuming starts at `step + 1`."""
+        return f"step_{int(step)}.pt"
+
     def as_list(self) -> list[str]:
         return [
             self.best_ckpt,

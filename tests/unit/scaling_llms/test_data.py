@@ -43,6 +43,7 @@ def dl_config() -> DataLoaderConfig:
     return DataLoaderConfig(
         seq_len=32,
         train_batch_size=8,
+        train_global_batch_size=8,
         eval_batch_size=8,
         start_sample_idx=0,
         seed=42,
@@ -119,7 +120,7 @@ def test_dataloader_configs(dataset_id, dl_config, dataset_registry, local_data_
     # and no new datasets are created in the Data Registry
     msg2overrides = {
         "same configs": {},
-        "different batch size": dict(train_batch_size=16),
+        "different batch size": dict(train_batch_size=16, train_global_batch_size=16),
         "different seq_len": dict(seq_len=16),
         "different start_sample_idx": dict(start_sample_idx=100),
     }
@@ -271,12 +272,11 @@ def test_get_dataloaders_creates_registers_and_syncs_when_dataset_missing(
 
     def _fake_make_tokenized_dataset(
         dataset_id: DatasetIdentity,
-        dataset_registry: DatasetRegistry,
         local_train_mmap_path: Path,
-        local_eval_mmap_path: Path,
         local_hf_cache_dir: Path,
-        local_tokenized_cache_dir: Path,
-    ) -> DatasetArtifactsDir:
+        local_eval_mmap_path: Path | None = None,
+        dataset_registry: DatasetRegistry | None = None,
+    ) -> tuple[DatasetArtifactsDir, TokenizedDatasetInfo]:
         created_calls["count"] += 1
         _write_dummy_token_mmaps(local_train_mmap_path, local_eval_mmap_path)
 
@@ -287,7 +287,7 @@ def test_get_dataloaders_creates_registers_and_syncs_when_dataset_missing(
             total_train_tokens=512,
             total_eval_tokens=256,
         )
-        return dataset_registry.register_dataset(
+        artifacts_dir = dataset_registry.register_dataset(
             src_path_train_bin=local_train_mmap_path,
             src_path_eval_bin=local_eval_mmap_path,
             identity=dataset_id,
@@ -296,6 +296,7 @@ def test_get_dataloaders_creates_registers_and_syncs_when_dataset_missing(
             total_train_tokens=dataset_info.total_train_tokens,
             total_eval_tokens=dataset_info.total_eval_tokens,
         )
+        return artifacts_dir, dataset_info
 
     monkeypatch.setattr(data_module, "make_tokenized_dataset", _fake_make_tokenized_dataset)
 

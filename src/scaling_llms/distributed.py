@@ -72,7 +72,10 @@ def is_ddp_model(model) -> bool:
 
 
 def apply_all_reduce_if_distributed(tensor: torch.Tensor) -> torch.Tensor:
-    """Helper to apply all-reduce to a tensor across DDP ranks, returning the reduced value on each rank."""
+    """
+    Helper to apply all-reduce to a tensor across DDP ranks, 
+    returning the reduced value on each rank.
+    """
     if is_distributed():
         dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
     return tensor
