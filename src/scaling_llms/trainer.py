@@ -19,7 +19,7 @@ from scaling_llms.distributed import (
 )
 from scaling_llms.tracking import Run
 from scaling_llms.utils.config import BaseJsonConfig
-from scaling_llms.lr_schedulers import LRSchedule
+from scaling_llms.lr_schedulers import LRSchedule, StepLRSchedule, lr_phase_ends
 from scaling_llms.utils.training import (
     compute_grad_zero_frac,
     compute_grad_norm,
@@ -32,9 +32,15 @@ from scaling_llms.utils.training import (
 )
 
 
-# -------------------------
+# =============================================================================
 # TRAINER CONFIG
-# -------------------------
+# -----------------------------------------------------------------------------
+# Declarative, user-facing config + validation ONLY. Device resolution has been
+# moved to RuntimeContext (see below), so this class no longer mutates itself in
+# __post_init__ beyond validation. The device/precision/fused_adamw/use_compile
+# fields here are the *requested* values; the *resolved* values live on
+# RuntimeContext.
+# =============================================================================
 @dataclass
 class TrainerConfig(BaseJsonConfig):
     # Optimization
@@ -44,21 +50,20 @@ class TrainerConfig(BaseJsonConfig):
     beta2: float = 0.95
     weight_decay: float = 0.1
     weight_decay_base_depth: int | None = None  # if set, scale wd by (base_depth / n_layer)**2
-    precision: str = "bf16"
+    precision: str = "bf16"  # requested; resolved on RuntimeContext
     grad_clip_norm: float | None = 1.0
     device: str = "auto"  # requested device: "auto" | "cpu" | "cuda"
     fused_adamw: bool | None = None  # None = auto: True on CUDA, False on CPU
 
     # Runtime and Reproducibility
     use_compile: bool = False
-    local_rank: int = 0  # set at runtime from LOCAL_RANK env var
     seed: int = 42
 
     # Dataloader
     iter_mode: Literal["infinite", "single-batch"] = "infinite"
 
     # LR Scheduler
-    lr_schedule: str | None = None  # "none", "cosine", "linear", "trapezoidal"
+    lr_schedule: str | None = "none"  # "none", "cosine", "linear", "trapezoidal" (None == "none")
     warmup_steps: int = 0
     min_lr_ratio: float = 0.0
     decay_steps: int | None = None  # only used for "trapezoidal"
@@ -71,12 +76,18 @@ class TrainerConfig(BaseJsonConfig):
     ckpt_log_freq: int = -1
     keep_last_n: int | None = 3
     best_eval_nll_tol: float = 1e-4
-    ckpt_at_stable_end: bool | None = None  # if True, also save a checkpoint at the end of stable LR (trapezoidal schedule only)
+    # Extra steps on top of the *_log_freq cadences. Each entry is a 0-based
+    # optimization step, or the name of an LR phase end ("warmup_end",
+    # "stable_end"; see lr_schedulers.lr_phase_ends). Like the cadences, they
+    # act after that step has run, so a checkpoint there resumes at step + 1.
+    eval_steps: list[int | str] | None = None  # evaluate after these steps; None -> []
+    ckpt_steps: list[int | str] | None = None  # evaluate + save step_<s>.pt, never rotated by keep_last_n;
+                                                # None -> ["stable_end"] if the schedule has one, else []
 
     # Timer
     enable_cuda_timer: bool = False
 
-    # Derived Args 
+    # Derived Args
     accum_steps: int = field(init=False, default=1)
     ## accum_steps is derived at runtime from
     ## DataLoaderConfig.train_global_batch_size + train_batch_size + world_size.
@@ -84,43 +95,8 @@ class TrainerConfig(BaseJsonConfig):
 
     # --- PRIVATE METHODS ---
     def __post_init__(self) -> None:
-        self._configure_device()
         self._validate_lr_scheduler()
-
-    def _configure_device(self) -> None:
-        self.local_rank = get_local_rank()
-
-        # Force CPU mode if requested or CUDA is unavailable.
-        if self.device == "cpu" or not torch.cuda.is_available():
-            self.device = "cpu"
-            self.precision = "fp32"
-            self.device_name = "cpu"
-            self.use_compile = False
-            if self.fused_adamw is None:
-                self.fused_adamw = False
-            return
-
-        # In DDP each process owns one GPU identified by local_rank.
-        if is_distributed():
-            torch.cuda.set_device(self.local_rank)
-            device_index = self.local_rank
-            self.device = f"cuda:{device_index}"
-        else:
-            device_index = torch.cuda.current_device()
-            self.device = f"cuda:{device_index}"
-
-        self.device_name = torch.cuda.get_device_name(device_index).lower()
-
-        # Heuristic defaults by GPU generation.
-        if "t4" in self.device_name:
-            self.precision = "fp16"
-        elif "a100" in self.device_name:
-            self.precision = "bf16"
-        elif "v100" in self.device_name:
-            self.precision = "fp16"
-
-        if self.fused_adamw is None:
-            self.fused_adamw = True
+        self._validate_extra_steps()
 
     def _validate_lr_scheduler(self) -> None:
         if self.num_steps <= 0:
@@ -137,6 +113,10 @@ class TrainerConfig(BaseJsonConfig):
                 "weight_decay_base_depth must be > 0 when set; "
                 f"got {self.weight_decay_base_depth}"
             )
+
+        # None means "no schedule" (constant LR)
+        if self.lr_schedule is None:
+            self.lr_schedule = LRSchedule.NONE.value
 
         try:
             LRSchedule(self.lr_schedule)
@@ -175,92 +155,235 @@ class TrainerConfig(BaseJsonConfig):
         if self.lr_schedule == LRSchedule.NONE:
             self.min_lr_ratio = 1.0
 
-        # Default to saving a checkpoint at the end of stable LR for trapezoidal schedule
-        if self.ckpt_at_stable_end is None:
-            self.ckpt_at_stable_end = self.lr_schedule == LRSchedule.TRAPEZOIDAL
+    def _validate_extra_steps(self) -> None:
+        ends = self.phase_ends
+        if self.eval_steps is None:
+            self.eval_steps = []
+        if self.ckpt_steps is None:
+            # Keep a checkpoint at the end of the stable phase by default: it is
+            # the branch point for a decay (warmup-stable-decay runs).
+            self.ckpt_steps = ["stable_end"] if "stable_end" in ends else []
+
+        for name in ("eval_steps", "ckpt_steps"):
+            steps = getattr(self, name)
+            if isinstance(steps, (str, int)):
+                raise TypeError(f"{name} must be a list of steps or phase names; got {steps!r}")
+            normalized: list[int | str] = []
+            for s in steps:
+                if isinstance(s, str):
+                    if s not in ends:
+                        raise ValueError(
+                            f"{name}: unknown phase {s!r} for lr_schedule={self.lr_schedule!r}; "
+                            f"this schedule has {sorted(ends) or 'no named phases'}"
+                        )
+                elif isinstance(s, bool) or not isinstance(s, int) or s < 0:
+                    raise ValueError(
+                        f"{name}: entries must be step indices >= 0 or phase names; got {s!r}"
+                    )
+                if s not in normalized:
+                    normalized.append(s)
+            setattr(self, name, normalized)
 
     @property
-    def decay_start_step(self) -> int | None:
-        if self.lr_schedule != LRSchedule.TRAPEZOIDAL or self.decay_steps is None:
-            return None
-        return self.num_steps - int(self.decay_steps)
+    def phase_ends(self) -> dict[str, int]:
+        """Last optimization step of each named LR phase (see lr_schedulers.lr_phase_ends)."""
+        return lr_phase_ends(
+            self.lr_schedule, self.num_steps, self.warmup_steps, self.decay_steps
+        )
+
+    def _resolve_steps(self, steps: list[int | str] | None) -> frozenset[int]:
+        ends = self.phase_ends
+        return frozenset(ends[s] if isinstance(s, str) else int(s) for s in (steps or []))
+
+    @property
+    def ckpt_step_set(self) -> frozenset[int]:
+        """Steps after which step_<s>.pt is saved and kept, regardless of ckpt_log_freq / keep_last_n."""
+        return self._resolve_steps(self.ckpt_steps)
+
+    @property
+    def eval_step_set(self) -> frozenset[int]:
+        """Steps after which to evaluate on top of eval_log_freq (includes every ckpt step)."""
+        return self._resolve_steps(self.eval_steps) | self.ckpt_step_set
+
+    # --- PUBLIC METHODS ---
+    def with_overrides(self, overrides: dict[str, Any]) -> TrainerConfig:
+        """
+        New config: this one with `overrides` applied, validated like any new config.
+
+        eval_steps / ckpt_steps that are not overridden keep their step indices and
+        the phase names the new schedule still defines (e.g. "stable_end" is dropped
+        when switching from trapezoidal to cosine, and re-resolves to the new stable
+        end when only the trapezoidal lengths change).
+        """
+        data = self.to_json()
+        data.update(overrides)
+        new_ends = lr_phase_ends(
+            data["lr_schedule"], data["num_steps"], data["warmup_steps"], data["decay_steps"]
+        )
+        for name in ("eval_steps", "ckpt_steps"):
+            if name not in overrides:
+                data[name] = [s for s in data[name] if not isinstance(s, str) or s in new_ends]
+        return TrainerConfig(**data)
 
     @classmethod
     def _postprocess_loaded_data(cls, data: dict[str, Any]) -> dict[str, Any]:
         # Legacy migration: accum_steps used to be user-set; it is now derived at
         # runtime from DataLoaderConfig.train_global_batch_size + world_size.
         data.pop("accum_steps", None)
+        # Legacy migration: local_rank used to be a config field; it is a runtime
+        # fact now (RuntimeContext reads it from the LOCAL_RANK env var).
+        data.pop("local_rank", None)
+        # Legacy migration: the trapezoidal-only ckpt_at_stable_end flag became the
+        # generic ckpt_steps (whose default already includes "stable_end").
+        if data.pop("ckpt_at_stable_end", None) is False and "ckpt_steps" not in data:
+            data["ckpt_steps"] = []
         return data
 
 
-# -------------------------
-# TRAINER CLASS
-# -------------------------
-class Trainer:
+# =============================================================================
+# RUNTIME CONTEXT
+# -----------------------------------------------------------------------------
+# Single source of truth for device + DDP runtime facts. Resolves the requested
+# device from the config (the logic that used to live in
+# TrainerConfig._configure_device) and exposes the resolved device / precision /
+# fused_adamw / use_compile alongside the DDP flags.
+#
+# Built once in experiments.build_trainer (before the model is moved to device /
+# wrapped) and handed to the Trainer, so every consumer sees the same values.
+# =============================================================================
+class RuntimeContext:
     def __init__(
         self,
-        cfg: TrainerConfig,
-        model: torch.nn.Module,  # already wrapped (DDP + compile)
-        raw_model: torch.nn.Module,  # unwrapped, used by CheckpointManager
-        optimizer: torch.optim.Optimizer,
-        scaler: torch.cuda.amp.GradScaler,
-        lr_scheduler: Any,
-        train_dl=None,
-        eval_dl=None,
-        run: Run | None = None,
+        device: str,
+        device_name: str,
+        precision: str,
+        fused_adamw: bool,
+        use_compile: bool,
+        local_rank: int,
+        is_main: bool,
+        world_size: int,
+        is_ddp: bool,
+        is_distributed_: bool,
     ):
-        # --- Key Attributes ---
-        self.cfg = cfg
-        self.model = model
-        self.raw_model = raw_model
-        self.optimizer = optimizer
-        self.scaler = scaler
-        self.lr_scheduler = lr_scheduler
-        self.train_dl = train_dl
-        self.eval_dl = eval_dl
-        self.device = cfg.device
-        self.run = run
+        # --- Resolved device / execution config ---
+        self.device = device
+        self.device_name = device_name
+        self.precision = precision
+        self.fused_adamw = fused_adamw
+        self.use_compile = use_compile
 
-        # --- Training State ---
-        self.step_idx: int = 0
-        self.tokens_seen_total: int = 0
-        self.consumed_samples: int = 0
-        self.best_eval_nll: float = float("inf")
-        self.best_step_idx: int = -1
+        # --- DDP facts ---
+        self.local_rank = local_rank
+        self.is_main = is_main
+        self.world_size = world_size
+        self.is_ddp = is_ddp
+        self.is_distributed = is_distributed_
 
-        # --- Private DDP Attributes ---
-        self._is_main = is_main_process()
-        self._world_size = get_world_size()
-        self._is_ddp = is_ddp_model(self.model)
+    @classmethod
+    def from_config(
+        cls, 
+        cfg: TrainerConfig, 
+        model: torch.nn.Module | None = None
+    ) -> "RuntimeContext":
+        """Resolve the requested device config into concrete runtime values.
 
-        # --- Training/Logging Objects & Flags ---
-        ## Init training data iterator
-        self.train_iter = self._init_train_iter(train_dl, cfg.iter_mode)
+        `model` is optional so the context can be built *early* (before the model
+        is moved to device / wrapped in DDP). When absent, `is_ddp` falls back to
+        `is_distributed()`; call `bind_model()` after wrapping to make it exact.
+        """
+        local_rank = get_local_rank()
+        precision = cfg.precision
+        use_compile = cfg.use_compile
+        fused_adamw = cfg.fused_adamw
 
-        ## Create tracking, logging, and checkpointing flags
-        self._tracking_enabled = (run is not None) and self._is_main
-        self._console_logging_enabled = self._is_main
-        self._checkpointing_enabled = (run is not None) and self._is_main
+        # Force CPU mode if requested or CUDA is unavailable.
+        if cfg.device == "cpu" or not torch.cuda.is_available():
+            device = "cpu"
+            precision = "fp32"
+            device_name = "cpu"
+            use_compile = False
+            if fused_adamw is None:
+                fused_adamw = False
+        else:
+            # In DDP each process owns one GPU identified by local_rank.
+            if is_distributed():
+                torch.cuda.set_device(local_rank)
+                device_index = local_rank
+            else:
+                device_index = torch.cuda.current_device()
+            device = f"cuda:{device_index}"
+            device_name = torch.cuda.get_device_name(device_index).lower()
 
-        ## Init Timers
-        self.wall_timer = make_timer("wall") if self._is_main else None
-        self.cuda_timer = (
-            make_timer("cuda_sync")
-            if self._is_main
-            and self.device.startswith("cuda")
-            and cfg.enable_cuda_timer
-            else None
+            # Heuristic defaults by GPU generation.
+            if "t4" in device_name:
+                precision = "fp16"
+            elif "a100" in device_name:
+                precision = "bf16"
+            elif "v100" in device_name:
+                precision = "fp16"
+
+            if fused_adamw is None:
+                fused_adamw = True
+
+        return cls(
+            device=device,
+            device_name=device_name,
+            precision=precision,
+            fused_adamw=fused_adamw,
+            use_compile=use_compile,
+            local_rank=local_rank,
+            is_main=is_main_process(),
+            world_size=get_world_size(),
+            is_ddp=is_ddp_model(model) if model is not None else is_distributed(),
+            is_distributed_=is_distributed(),
         )
 
-        ## Init CheckpointManager — only on main process
-        self.ckpt_manager = (
-            self._create_ckpt_manager() if self._checkpointing_enabled else None
-        )
+    def bind_model(self, model: torch.nn.Module) -> "RuntimeContext":
+        """Recompute `is_ddp` from the actual (post-wrapping) model."""
+        self.is_ddp = is_ddp_model(model)
+        return self
 
-        ## Init Logger
-        self.logger = make_trainer_logger(self.run)
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "device": self.device,
+            "device_name": self.device_name,
+            # Resolved values (the trainer config records only the requested ones)
+            "precision": self.precision,
+            "fused_adamw": self.fused_adamw,
+            "use_compile": self.use_compile,
+            "is_distributed": self.is_distributed,
+            "is_main_process": self.is_main,
+            "world_size": self.world_size,
+            "local_rank": self.local_rank,
+            "is_ddp_model": self.is_ddp,
+        }
 
-    # --- STATE DICT ---
+
+# =============================================================================
+# TRAINER STATE
+# -----------------------------------------------------------------------------
+# Mutable training progress + best-checkpoint tracking. Owns its own
+# (de)serialization so Trainer.state_dict / load_state_dict just delegate.
+# =============================================================================
+@dataclass
+class TrainerState:
+    step_idx: int = 0
+    tokens_seen_total: int = 0
+    consumed_samples: int = 0
+    best_eval_nll: float = float("inf")
+    best_step_idx: int = -1
+
+    def advance(self) -> None:
+        self.step_idx += 1
+
+    def update(self, tokens: int, samples: int) -> None:
+        self.tokens_seen_total += tokens
+        self.consumed_samples += samples
+
+    def update_best(self, eval_nll: float, step_idx: int) -> None:
+        self.best_eval_nll = float(eval_nll)
+        self.best_step_idx = int(step_idx)
+
     def state_dict(self) -> dict[str, Any]:
         """Get trainer state as a dictionary."""
         return {
@@ -279,153 +402,292 @@ class Trainer:
         self.best_step_idx = int(state.get("best_step_idx", -1))
         self.consumed_samples = int(state.get("consumed_samples", 0))
 
-    # --- PUBLIC API ---
-    def train(self, max_steps: int | None = None):
-        # PRE-TRAINING SETUP
-        # Determine target total steps and remaining steps
-        target_total = self.cfg.num_steps if max_steps is None else max_steps
-        remaining_steps = target_total - self.step_idx
-        if remaining_steps <= 0:
-            raise ValueError(
-                f"Training already complete or beyond target. "
-                f"Current step_idx={self.step_idx}, target_total={target_total}. "
-                f"To continue training, pass max_steps > {self.step_idx}."
-            )
 
-        # Log model metadata on first run — main process only
-        if self._tracking_enabled and (self.step_idx == 0) and (self.run is not None):
-            self.run.log_metadata(
-                self.raw_model.cfg, METADATA_FILES.model_config, format="json"
-            )
-            self.run.log_metadata(
-                get_model_class_info(self.raw_model),
-                METADATA_FILES.model_class,
-                format="json",
-            )
-            self.run.log_metadata(
-                self.cfg, METADATA_FILES.trainer_config, format="json"
-            )
+# =============================================================================
+# STEP TIMERS
+# -----------------------------------------------------------------------------
+# Bundles the wall-clock and (optional) CUDA timer so the step runner doesn't repeat
+# `if timer is not None` guards. Both may be absent (e.g. on non-main ranks).
+# =============================================================================
+class StepTimers:
+    def __init__(self, enable_wall: bool, enable_cuda: bool):
+        self.wall = make_timer("wall") if enable_wall else None
+        self.cuda = make_timer("cuda_sync") if enable_cuda else None
 
-        if self._console_logging_enabled:
-            self.logger.log_start(
-                model_params=f"{sum(p.numel() for p in self.raw_model.parameters()):,}",
-                n_layer=self.raw_model.cfg.n_layer,
-                n_embd=self.raw_model.cfg.n_embd,
-                vocab_size=f"{self.raw_model.cfg.vocab_size:,}",
-                device=self.device,
-                device_name=self.cfg.device_name,
-                world_size=self._world_size,
-                precision=self.cfg.precision,
-                max_num_steps=target_total,
-                remaining_steps=remaining_steps,
-                accum_steps=self.cfg.accum_steps,
-                lr=self.cfg.lr,
-                step_idx=self.step_idx,
-                warmup_steps=self.cfg.warmup_steps,
-                lr_schedule=self.cfg.lr_schedule or "none",
-                weight_decay=self.cfg.weight_decay,
-                weight_decay_base_depth=self.cfg.weight_decay_base_depth,
-                using_mup=self.raw_model.cfg.using_mup,
-                mup_base_width=self.raw_model.cfg.mup_base_width,
-            )
+    def start(self) -> None:
+        if self.wall is not None:
+            self.wall.start()
+        if self.cuda is not None:
+            self.cuda.start()
 
-        # MAIN TRAINING LOOP
-        for _ in range(remaining_steps):
-            # Optimize
-            train_metrics = self.optimizer_step()
-            if train_metrics and self._console_logging_enabled:
-                self.logger.log_train_step(
-                    step=self.step_idx,
-                    nll=train_metrics["nll"],
-                    ppl=train_metrics["ppl"],
-                    tokens_seen_total=train_metrics["tokens_seen_total"],
-                    tokens_per_sec=train_metrics["tokens_per_sec"],
-                    step_ms=train_metrics["step_ms"],
-                    lr=train_metrics["lr"],
-                    level=logging.INFO,
+    def stop(self) -> None:
+        if self.wall is not None:
+            self.wall.stop()
+        if self.cuda is not None:
+            self.cuda.stop()
+
+    @property
+    def wall_ms(self) -> float:
+        return self.wall.elapsed_ms() if self.wall is not None else float("nan")
+
+
+# =============================================================================
+# METRICS COLLECTOR
+# -----------------------------------------------------------------------------
+# Owns metric computation (network / system / training diagnostics) and the
+# cross-GPU reduction of raw step counters. Holds refs to the shared deps so the
+# call sites stay short.
+# =============================================================================
+class MetricsCollector:
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer,
+        rt: RuntimeContext,
+        timers: StepTimers,
+    ):
+        self.model = model
+        self.optimizer = optimizer
+        self.rt = rt
+        self.timers = timers
+
+    def reduce_step_metrics(
+        self,
+        loss_sum: torch.Tensor,
+        tokens: int,
+        samples: int,
+    ) -> tuple[torch.Tensor, int, int]:
+        tokens_t = torch.tensor(tokens, device=self.rt.device, dtype=torch.long)
+        samples_t = torch.tensor(samples, device=self.rt.device, dtype=torch.long)
+
+        apply_all_reduce_if_distributed(loss_sum)
+        apply_all_reduce_if_distributed(tokens_t)
+        apply_all_reduce_if_distributed(samples_t)
+
+        return loss_sum, int(tokens_t.item()), int(samples_t.item())
+
+    def network(self) -> dict[str, Any]:
+        return {
+            "grad_zero_frac": float(compute_grad_zero_frac(self.model)),
+            "grad_norm": (gn_pre := float(compute_grad_norm(self.model))),
+            "param_norm": (pn_pre := float(compute_param_norm(self.model))),
+            "grad_to_param_ratio": float(compute_grad_to_param_ratio(gn_pre, pn_pre)),
+        }
+
+    def system(self, tokens: int) -> dict[str, Any]:
+        is_cuda = str(self.rt.device).startswith("cuda")
+
+        # Peak GPU memory allocated (in GB)
+        metrics = {
+            "peak_alloc_gb": float(
+                torch.cuda.max_memory_allocated() / 1024**3 if is_cuda else 0.0
+            ),
+        }
+
+        # CUDA time (GPU compute only)
+        if self.timers.cuda is not None:
+            cuda_ms = self.timers.cuda.elapsed_ms()
+
+            if cuda_ms > 0:
+                cuda_tokens_per_sec_per_gpu = (tokens / self.rt.world_size) / (
+                    cuda_ms / 1e3
                 )
+                cuda_tokens_per_sec = tokens / (cuda_ms / 1e3)
+            else:
+                cuda_tokens_per_sec_per_gpu = float("nan")
+                cuda_tokens_per_sec = float("nan")
 
-            # Did optimazation step idx has reached the end of the stable phase?
-            is_trapezoidal_ckpt_step = (
-                self.cfg.ckpt_at_stable_end
-                and self.cfg.decay_start_step is not None
-                and (self.step_idx == self.cfg.decay_start_step - 1)
+            metrics["cuda_step_ms"] = float(cuda_ms)
+            metrics["cuda_tokens_per_sec_per_gpu"] = float(cuda_tokens_per_sec_per_gpu)
+            metrics["cuda_tokens_per_sec"] = float(cuda_tokens_per_sec)
+
+        return metrics
+
+    def training(
+        self,
+        state: TrainerState,
+        loss_sum: torch.Tensor,
+        tokens: int,
+    ) -> dict[str, Any]:
+        nll = float((loss_sum / max(1, tokens)).item())
+        ppl = math.exp(nll) if nll < 20 else float("inf")
+        wall_ms = self.timers.wall_ms
+        tokens_per_sec_per_gpu = (
+            (tokens / self.rt.world_size) / (wall_ms / 1e3)
+            if wall_ms > 0
+            else float("nan")
+        )
+        tokens_per_sec = tokens / (wall_ms / 1e3) if wall_ms > 0 else float("nan")
+
+        return {
+            "step": int(state.step_idx),
+            "loss_sum": float(loss_sum.item()),
+            "nll": nll,
+            "ppl": ppl,
+            "tokens": int(tokens),
+            "tokens_seen_total": int(state.tokens_seen_total),
+            "step_ms": float(wall_ms),
+            "tokens_per_sec": float(tokens_per_sec),
+            "tokens_per_gpu": int(
+                tokens / self.rt.world_size
+            ),  # estimate of tokens processed per GPU for this step
+            "tokens_per_sec_per_gpu": float(tokens_per_sec_per_gpu),
+            "lr": float(self.optimizer.param_groups[0]["lr"]),
+        }
+
+
+# =============================================================================
+# METRICS REPORTER
+# -----------------------------------------------------------------------------
+# Centralizes the two logging channels and their gating:
+#   - structured tracking (run.log_metrics / run.log_tb) => tracking_enabled
+#   - console reporting (make_trainer_logger) => console_enabled (main rank)
+# Mutable across attach_run so the step runner can hold a stable reference.
+# =============================================================================
+class MetricsReporter:
+    def __init__(self, run: Run | None, is_main: bool, enable_tb: bool):
+        self.is_main = is_main
+        self.enable_tb = enable_tb
+        self.console_enabled = is_main
+        self.attach_run(run)
+
+    def attach_run(self, run: Run | None) -> None:
+        self.run = run
+        self.tracking_enabled = (run is not None) and self.is_main
+        self.logger = make_trainer_logger(run)
+
+    # --- structured tracking (jsonl + optional tensorboard) ---
+    def log_metrics(self, cat2metrics: dict[str, Any], step: int) -> None:
+        if not self.tracking_enabled:
+            return
+        self.run.log_metrics(cat2metrics, step)
+        if self.enable_tb:
+            self.run.log_tb(cat2metrics, step)
+
+    def push_metrics(self) -> None:
+        """Upload metrics/ to remote storage now (no-op unless the run has an upload fn)."""
+        if self.tracking_enabled:
+            self.run.push_metrics()
+
+    # --- console reporting (main rank only) ---
+    def log_start(self, **kwargs) -> None:
+        if self.console_enabled:
+            self.logger.log_start(**kwargs)
+
+    def log_train_console(self, step: int, m: dict[str, Any]) -> None:
+        if self.console_enabled:
+            self.logger.log_train_step(
+                step=step,
+                nll=m["nll"],
+                ppl=m["ppl"],
+                tokens_seen_total=m["tokens_seen_total"],
+                tokens_per_sec=m["tokens_per_sec"],
+                step_ms=m["step_ms"],
+                lr=m["lr"],
+                level=logging.INFO,
             )
 
-            # Evaluation
-            if (
-                (self.eval_dl is not None)
-                and (
-                    (
-                        (self.cfg.eval_log_freq > 0)
-                        and (
-                            (
-                                self.step_idx % self.cfg.eval_log_freq == 0
-                            )  # regular eval interval
-                            or (
-                                self.step_idx == target_total - 1
-                            )  # always eval at the last step
-                        )
-                    )
-                    or is_trapezoidal_ckpt_step
-                    # for trapezoidal lr schedule  
-                )
-            ):
-                self._run_eval_cycle()
-
-            # Checkpointing
-            ## Step-wise
-            if (
-                self._checkpointing_enabled
-                and (self.cfg.ckpt_log_freq > 0)
-                and (self.step_idx > 0)  # Avoid saving checkpoint at step_idx=0
-                and (self.step_idx % self.cfg.ckpt_log_freq == 0)
-            ):
-                self.save_checkpoint(
-                    f"step_{self.step_idx}.pt", 
-                    resume_step_idx=self.step_idx+1, 
-                    log_step_idx=self.step_idx
-                )
-                # NOTE: resuming from this checkpoint should start at the next optimization step
-
-            ## Only for Trapezoidal LR Schedule: checkpoint after the last step of the stable phase 
-            if self._checkpointing_enabled and is_trapezoidal_ckpt_step:
-                self.save_checkpoint(
-                    CKPT_FILES.trapezoidal_ckpt,
-                    resume_step_idx=self.cfg.decay_start_step,
-                    log_step_idx=self.step_idx,
-                )
-                
-            # Update LR
-            if self.lr_scheduler is not None:
-                self.lr_scheduler.step()
-
-            # Advance global step index
-            self.step_idx += 1
-
-        # POST-TRAINING LOGGING
-        # Always save a final checkpoint at the end of training if checkpointing is enabled
-        if self._checkpointing_enabled and (self.cfg.ckpt_log_freq > 0):
-            self.save_checkpoint(
-                CKPT_FILES.last_ckpt, 
-                resume_step_idx=self.step_idx, 
-                log_step_idx=self.step_idx - 1
+    def log_eval_console(self, step: int, m: dict[str, Any]) -> None:
+        if self.console_enabled:
+            self.logger.log_eval_step(
+                step=step,
+                nll=m["nll"],
+                ppl=m["ppl"],
+                tokens=m["tokens"],
             )
+
+    def log_checkpoint_console(self, msg: str) -> None:
+        if self.console_enabled:
+            self.logger.log_checkpoint(msg)
+
+
+# =============================================================================
+# CHECKPOINT COORDINATOR
+# -----------------------------------------------------------------------------
+# Wraps CheckpointManager AND the save policy: step cadence (ckpt_log_freq),
+# pinned steps (ckpt_steps), best eval, and the final checkpoint. Only exists
+# when checkpointing is enabled; Trainer treats `ckpt_coord is None` as
+# "checkpointing disabled".
+#
+# Step convention: a checkpoint taken after optimization step s has completed
+# stores step_idx = s + 1 (the step a resumed run starts at) and logs step s.
+# =============================================================================
+class CheckpointCoordinator:
+    def __init__(self, manager: CheckpointManager, cfg: TrainerConfig):
+        self.manager = manager
+        self.cfg = cfg
+        self.pinned_steps = cfg.ckpt_step_set
+
+    def save(
+        self,
+        state: TrainerState,
+        name: str,
+        resume_step_idx: int | None = None,
+        log_step_idx: int | None = None,
+    ) -> Path:
+        trainer_state = state.state_dict()
+        if resume_step_idx is not None:
+            # Use provided resume_step_idx for the checkpoint's step index,
+            # instead of the current trainer state step_idx.
+            trainer_state["step_idx"] = int(resume_step_idx)
+        return self.manager.save(trainer_state, name, log_step_idx=log_step_idx)
+
+    def save_after_step(self, state: TrainerState, name: str, step: int) -> Path:
+        """Save the state as it is after optimization step `step`; resuming starts at `step + 1`."""
+        return self.save(state, name, resume_step_idx=step + 1, log_step_idx=step)
+
+    def maybe_save_step(self, state: TrainerState) -> bool:
+        """step_<s>.pt on the ckpt_log_freq cadence (never at step 0) or at a pinned ckpt_steps step."""
+        step = state.step_idx
+        on_cadence = (
+            (self.cfg.ckpt_log_freq > 0)
+            and (step > 0)  # Avoid saving a cadence checkpoint at step_idx=0
+            and (step % self.cfg.ckpt_log_freq == 0)
+        )
+        if on_cadence or step in self.pinned_steps:
+            self.save_after_step(state, CKPT_FILES.step_ckpt(step), step)
+            return True
+        return False
+
+    def maybe_save_best(self, state: TrainerState, eval_nll: float) -> bool:
+        """Save a new best checkpoint if eval nll improved beyond tolerance."""
+        if eval_nll < state.best_eval_nll - self.cfg.best_eval_nll_tol:
+            state.update_best(eval_nll, state.step_idx)
+            self.save_after_step(state, CKPT_FILES.best_ckpt, state.step_idx)
+            return True
+        return False
+
+    def save_last(self, state: TrainerState) -> None:
+        """Final checkpoint. Called after the loop, which has already advanced past the last step."""
+        if self.cfg.ckpt_log_freq > 0:
+            self.save_after_step(state, CKPT_FILES.last_ckpt, state.step_idx - 1)
+
+
+# =============================================================================
+# EVALUATOR
+# -----------------------------------------------------------------------------
+# Pure eval loop over a dataloader (forward + cross-GPU reduce). Reporting and
+# best-checkpoint decisions are orchestrated by Trainer, not here.
+# =============================================================================
+class Evaluator:
+    def __init__(self, model: torch.nn.Module, rt: RuntimeContext):
+        self.model = model
+        self.rt = rt
 
     @torch.no_grad()
     def evaluate(self, eval_dl) -> dict[str, Any]:
         self.model.eval()
 
-        total_loss = torch.zeros((), device=self.device, dtype=torch.float64)
-        total_tokens = torch.zeros((), device=self.device, dtype=torch.long)
+        total_loss = torch.zeros((), device=self.rt.device, dtype=torch.float64)
+        total_tokens = torch.zeros((), device=self.rt.device, dtype=torch.long)
 
         for idx, targets in eval_dl:
-            idx = idx.to(self.device, non_blocking=True)
-            targets = targets.to(self.device, non_blocking=True)
+            idx = idx.to(self.rt.device, non_blocking=True)
+            targets = targets.to(self.rt.device, non_blocking=True)
 
             out = self.model(idx, targets, loss_reduction="sum")
             total_loss += out.loss.detach().to(torch.float64)
-            total_tokens += targets.numel() 
+            total_tokens += targets.numel()
             # NOTE: assumes all tokens are valid, i.e. no padding tokens that should be ignored
 
         apply_all_reduce_if_distributed(total_loss)
@@ -443,57 +705,44 @@ class Trainer:
             "tokens": total_tokens,
         }
 
-    def save_checkpoint(
+
+# =============================================================================
+# TRAIN STEP RUNNER
+# -----------------------------------------------------------------------------
+# The training heart: micro-step forward/backward, grad accumulation with DDP
+# no_sync, unscale/clip, optimizer step, and per-step metric collection. Returns
+# the category->metrics dict for the step (empty on non-main ranks). Does NOT
+# log — Trainer routes the returned metrics to the reporter.
+# =============================================================================
+class TrainStepRunner:
+    def __init__(
         self,
-        name: str,
-        resume_step_idx: int | None = None,
-        log_step_idx: int | None = None,
-    ) -> Path:
-        if self.ckpt_manager is None:
-            raise RuntimeError(
-                "Cannot save checkpoint when Trainer.ckpt_manager is None."
-                "Attach Trainer to a run using trainer.attach_run(run) to enable checkpointing."
-            )
+        cfg: TrainerConfig,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer,
+        scaler: torch.cuda.amp.GradScaler,
+        rt: RuntimeContext,
+        timers: StepTimers,
+        collector: MetricsCollector,
+        reporter: MetricsReporter,
+        train_iter=None,
+    ):
+        self.cfg = cfg
+        self.model = model
+        self.optimizer = optimizer
+        self.scaler = scaler
+        self.rt = rt
+        self.timers = timers
+        self.collector = collector
+        self.reporter = reporter  # only read for the tracking gate on network diagnostics
+        self.train_iter = train_iter
 
-        trainer_state = self.state_dict()
+    def set_train_iter(self, train_iter) -> None:
+        self.train_iter = train_iter
 
-        if resume_step_idx is not None:
-            # Use provided resume_step_idx for the checkpoint's step index, 
-            # instead of the current trainer state step_idx.
-            trainer_state["step_idx"] = int(resume_step_idx)
-
-        return self.ckpt_manager.save(trainer_state, name, log_step_idx=log_step_idx)
-
-    def attach_run(self, run: Run) -> None:
-        self.run = run
-        self._tracking_enabled = (run is not None) and self._is_main
-        self._checkpointing_enabled = (run is not None) and self._is_main
-        self.logger = make_trainer_logger(self.run)
-        if self._checkpointing_enabled:
-            self.ckpt_manager = self._create_ckpt_manager()
-
-    def attach_dataloaders(self, train_dl=None, eval_dl=None, iter_mode=None) -> None:
-        self.train_dl = train_dl
-        self.eval_dl = eval_dl
-        iter_mode = iter_mode or self.cfg.iter_mode
-        self.train_iter = self._init_train_iter(train_dl, iter_mode)
-
-    def get_runtime_info(self) -> dict[str, Any]:
-        return {
-            "device": self.device,
-            "device_name": self.cfg.device_name,
-            "is_distributed": is_distributed(),
-            "is_main_process": self._is_main,
-            "world_size": self._world_size,
-            "local_rank": self.cfg.local_rank,
-            "is_ddp_model": self._is_ddp,
-        }
-
-    # --- TRAINING CORE ---
-    def train_micro_step(self, idx, targets) -> torch.Tensor:
-
+    def micro_step(self, idx, targets) -> torch.Tensor:
         # Forward (use AMP if precision = "fp16" or "bf16")
-        with make_autocast_context(self.device, self.cfg.precision):
+        with make_autocast_context(self.rt.device, self.rt.precision):
             out = self.model(idx, targets, loss_reduction="sum")
             loss_sum_tokens = out.loss
 
@@ -512,23 +761,18 @@ class Trainer:
 
         return loss_sum_tokens.detach()
 
-    def optimizer_step(self) -> dict[str, Any]:
-
+    def optimizer_step(self, state: TrainerState) -> dict[str, dict[str, Any]]:
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
 
         # 1) Init counters and data vars
-        if self._is_main and str(self.device).startswith("cuda"):
+        if self.rt.is_main and str(self.rt.device).startswith("cuda"):
             torch.cuda.reset_peak_memory_stats()
 
-        ## Start timers
-        if self.wall_timer is not None:
-            self.wall_timer.start()
-        if self.cuda_timer is not None:
-            self.cuda_timer.start()
+        self.timers.start()
 
         loss_sum: torch.Tensor = torch.zeros(
-            (), device=self.device, dtype=torch.float64
+            (), device=self.rt.device, dtype=torch.float64
         )  # accumulate losses on device
         tokens: int = 0
         samples: int = 0
@@ -538,14 +782,14 @@ class Trainer:
         for micro_idx in range(self.cfg.accum_steps):
             ## Sample the next batch of indices
             idx, targets = next(self.train_iter)
-            idx, targets = idx.to(self.device), targets.to(self.device)
+            idx, targets = idx.to(self.rt.device), targets.to(self.rt.device)
 
             ## Skip gradient all-reduce on non-final micro-steps (DDP optimisation)
-            skip_sync = self._is_ddp and micro_idx < self.cfg.accum_steps - 1
+            skip_sync = self.rt.is_ddp and micro_idx < self.cfg.accum_steps - 1
             ctx = self.model.no_sync() if skip_sync else nullcontext()
             with ctx:
                 ## Forward/Backward Pass
-                loss_sum += self.train_micro_step(idx, targets).to(torch.float64)
+                loss_sum += self.micro_step(idx, targets).to(torch.float64)
                 tokens += int(targets.numel())  # assumes no padding
                 samples += idx.size(0)
 
@@ -568,12 +812,12 @@ class Trainer:
 
         ## Network diagnostics (rank 0 only)
         if (
-            self._tracking_enabled
+            self.reporter.tracking_enabled
             and (self.cfg.net_log_freq > 0)
-            and (self.step_idx > 0)  # Avoid logging network diagnostics at step_idx=0
-            and (self.step_idx % self.cfg.net_log_freq == 0)
+            and (state.step_idx > 0)  # Avoid logging network diagnostics at step_idx=0
+            and (state.step_idx % self.cfg.net_log_freq == 0)
         ):
-            cat2metrics[METRIC_CATS.network] = self._compute_network_diagnostics()
+            cat2metrics[METRIC_CATS.network] = self.collector.network()
 
         # 4) Optimizer step
         if self.scaler.is_enabled():
@@ -582,203 +826,302 @@ class Trainer:
         else:
             self.optimizer.step()
 
-        ## Stop timers
-        if self.wall_timer is not None:
-            self.wall_timer.stop()
-        if self.cuda_timer is not None:
-            self.cuda_timer.stop()
+        self.timers.stop()
 
         # 5) Post-step metrics
         ## All-reduce step metrics across GPUs for consistent logging (no-op single GPU)
-        loss_sum, tokens, samples = self._reduce_step_metrics(loss_sum, tokens, samples)
+        loss_sum, tokens, samples = self.collector.reduce_step_metrics(
+            loss_sum, tokens, samples
+        )
 
-        self.consumed_samples += samples
-        self.tokens_seen_total += tokens
+        state.update(tokens, samples)
 
-        if not self._is_main:
+        if not self.rt.is_main:
             return {}  # Only the main process computes and logs metrics
 
         ## Training Metrics (always computed)
-        cat2metrics[METRIC_CATS.train] = self._compute_training_metrics(
-            loss_sum, tokens
-        )
+        cat2metrics[METRIC_CATS.train] = self.collector.training(state, loss_sum, tokens)
 
         ## System Diagnostics
         if (
             (self.cfg.sys_log_freq > 0)
-            and (self.step_idx > 0)  # Avoid logging system diagnostics at step_idx=0
-            and (self.step_idx % self.cfg.sys_log_freq == 0)
+            and (state.step_idx > 0)  # Avoid logging system diagnostics at step_idx=0
+            and (state.step_idx % self.cfg.sys_log_freq == 0)
         ):
-            cat2metrics[METRIC_CATS.system] = self._compute_system_diagnostics(tokens)
+            cat2metrics[METRIC_CATS.system] = self.collector.system(tokens)
 
-        # 6) Metric Logging
-        if self._tracking_enabled:
-            self._log_metrics(cat2metrics)
+        return cat2metrics
 
-        return cat2metrics.get(METRIC_CATS.train, {})
 
-    # --- PRIVATE METHODS ---
-    # LOGGING/TRACKING
-    def _log_metrics(self, cat2metrics, step=None):
-        if not self._tracking_enabled:
+# =============================================================================
+# TRAINER (ORCHESTRATOR)
+# -----------------------------------------------------------------------------
+# Receives configs + collaborators, wires them, and exposes the public API.
+# Owns only the top-level train() loop and thin delegating API methods.
+# =============================================================================
+class Trainer:
+    def __init__(
+        self,
+        cfg: TrainerConfig,
+        model: torch.nn.Module,  # already wrapped (DDP + compile)
+        raw_model: torch.nn.Module,  # unwrapped, used by CheckpointManager
+        optimizer: torch.optim.Optimizer,
+        scaler: torch.cuda.amp.GradScaler,
+        lr_schedule: StepLRSchedule | None,  # LR derived from step_idx; None keeps the optimizer's LR
+        train_dl=None,
+        eval_dl=None,
+        run: Run | None = None,
+        runtime: RuntimeContext | None = None,
+    ):
+        # --- Key Attributes ---
+        self.cfg = cfg
+        self.model = model
+        self.raw_model = raw_model
+        self.optimizer = optimizer
+        self.scaler = scaler
+        self.lr_schedule = lr_schedule
+        self.train_dl = train_dl
+        self.eval_dl = eval_dl
+        self.run = run
+
+        # --- Runtime Context (resolves device + DDP facts) ---
+        # Accept a context built early by the caller (so the model was moved to
+        # device / wrapped using the SAME resolved values); otherwise build one.
+        # Either way, bind the actual wrapped model so is_ddp is exact.
+        self.rt = runtime if runtime is not None else RuntimeContext.from_config(cfg, model)
+        self.rt.bind_model(model)
+        self.device = self.rt.device  # convenience alias
+
+        # --- Training State ---
+        self.state = TrainerState()
+
+        # --- Timers ---
+        self.timers = StepTimers(
+            enable_wall=self.rt.is_main,
+            enable_cuda=(
+                self.rt.is_main
+                and self.rt.device.startswith("cuda")
+                and cfg.enable_cuda_timer
+            ),
+        )
+
+        # --- Metrics collection + reporting ---
+        self.collector = MetricsCollector(model, optimizer, self.rt, self.timers)
+        self.reporter = MetricsReporter(
+            run, is_main=self.rt.is_main, enable_tb=cfg.enable_tb
+        )
+
+        # --- Evaluation ---
+        self.evaluator = Evaluator(model, self.rt)
+
+        # --- Checkpointing (main process + run only) ---
+        self.ckpt_coord = self._create_ckpt_coord(run)
+
+        # --- Step runner (one optimizer step per call) ---
+        self.step_runner = TrainStepRunner(
+            cfg=cfg,
+            model=model,
+            optimizer=optimizer,
+            scaler=scaler,
+            rt=self.rt,
+            timers=self.timers,
+            collector=self.collector,
+            reporter=self.reporter,
+            train_iter=self._init_train_iter(train_dl, cfg.iter_mode),
+        )
+
+    # -------------------------------------------------------------------------
+    # STATE DICT (delegates to TrainerState)
+    # -------------------------------------------------------------------------
+    def state_dict(self) -> dict[str, Any]:
+        return self.state.state_dict()
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.state.load_state_dict(state)
+
+    # -------------------------------------------------------------------------
+    # PUBLIC API
+    # -------------------------------------------------------------------------
+    def log_run_config(self) -> None:
+        """
+        Write the model + trainer configs to the run (main process only): the
+        files resume / branch rebuild a trainer from.
+        """
+        if not (self.reporter.tracking_enabled and self.run is not None):
             return
+        self.run.log_metadata(
+            self.raw_model.cfg, METADATA_FILES.model_config, format="json"
+        )
+        self.run.log_metadata(
+            get_model_class_info(self.raw_model),
+            METADATA_FILES.model_class,
+            format="json",
+        )
+        self.run.log_metadata(
+            self.cfg, METADATA_FILES.trainer_config, format="json"
+        )
 
-        if step is None:
-            step = self.step_idx
+    def train(self, max_steps: int | None = None):
+        # PRE-TRAINING SETUP
+        # Determine target total steps and remaining steps
+        target_total = self.cfg.num_steps if max_steps is None else max_steps
+        remaining_steps = target_total - self.state.step_idx
+        if remaining_steps <= 0:
+            raise ValueError(
+                f"Training already complete or beyond target. "
+                f"Current step_idx={self.state.step_idx}, target_total={target_total}. "
+                f"To continue training, pass max_steps > {self.state.step_idx}."
+            )
 
-        # Always log metrics as JSONL
-        self.run.log_metrics(cat2metrics, step)
+        # Log model + trainer configs on the run's first session. A run that starts
+        # past step 0 (a branch) logs them itself via log_run_config().
+        if self.state.step_idx == 0:
+            self.log_run_config()
 
-        # Log metrics to TensorBoard if enabled
-        if self.cfg.enable_tb:
-            self.run.log_tb(cat2metrics, step)
+        self.reporter.log_start(
+            model_params=f"{sum(p.numel() for p in self.raw_model.parameters()):,}",
+            n_layer=self.raw_model.cfg.n_layer,
+            n_embd=self.raw_model.cfg.n_embd,
+            vocab_size=f"{self.raw_model.cfg.vocab_size:,}",
+            device=self.rt.device,
+            device_name=self.rt.device_name,
+            world_size=self.rt.world_size,
+            precision=self.rt.precision,
+            max_num_steps=target_total,
+            remaining_steps=remaining_steps,
+            accum_steps=self.cfg.accum_steps,
+            lr=self.cfg.lr,
+            step_idx=self.state.step_idx,
+            warmup_steps=self.cfg.warmup_steps,
+            lr_schedule=self.cfg.lr_schedule or "none",
+            weight_decay=self.cfg.weight_decay,
+            weight_decay_base_depth=self.cfg.weight_decay_base_depth,
+            using_mup=self.raw_model.cfg.using_mup,
+            mup_base_width=self.raw_model.cfg.mup_base_width,
+        )
 
+        # Steps that get an eval on top of the eval_log_freq cadence (eval_steps + ckpt_steps)
+        eval_steps = self.cfg.eval_step_set
+
+        # MAIN TRAINING LOOP
+        for _ in range(remaining_steps):
+            step = self.state.step_idx
+
+            # LR for this step is a pure function of step_idx, so a resumed run
+            # needs no scheduler state to get it right.
+            if self.lr_schedule is not None:
+                self.lr_schedule.apply(step)
+
+            # Optimize
+            cat2metrics = self.step_runner.optimizer_step(self.state)
+            if cat2metrics:  # main process only
+                self.reporter.log_metrics(cat2metrics, self.state.step_idx)
+                train_metrics = cat2metrics.get(METRIC_CATS.train, {})
+                if train_metrics:
+                    self.reporter.log_train_console(self.state.step_idx, train_metrics)
+
+            # Evaluation: eval_log_freq cadence, the last step, and eval_steps / ckpt_steps.
+            # Decided from step + config only, so every rank agrees (evaluate all-reduces).
+            on_eval_cadence = (self.cfg.eval_log_freq > 0) and (
+                (step % self.cfg.eval_log_freq == 0)  # regular eval interval
+                or (step == target_total - 1)  # always eval at the last step
+            )
+            if (self.eval_dl is not None) and (on_eval_cadence or step in eval_steps):
+                self._run_eval_cycle()
+
+            # Checkpointing: ckpt_log_freq cadence and pinned ckpt_steps (step_<s>.pt)
+            if self.ckpt_coord is not None:
+                self.ckpt_coord.maybe_save_step(self.state)
+
+            # Advance global step index
+            self.state.advance()
+
+        # POST-TRAINING LOGGING
+        # Always save a final checkpoint at the end of training if enabled
+        if self.ckpt_coord is not None:
+            self.ckpt_coord.save_last(self.state)
+
+    def evaluate(self, eval_dl) -> dict[str, Any]:
+        return self.evaluator.evaluate(eval_dl)
+
+    def save_checkpoint(
+        self,
+        name: str,
+        resume_step_idx: int | None = None,
+        log_step_idx: int | None = None,
+    ) -> Path:
+        if self.ckpt_coord is None:
+            raise RuntimeError(
+                "Cannot save checkpoint when checkpointing is disabled. "
+                "Attach Trainer to a run using trainer.attach_run(run) to enable checkpointing."
+            )
+        return self.ckpt_coord.save(
+            self.state, name, resume_step_idx=resume_step_idx, log_step_idx=log_step_idx
+        )
+
+    def attach_run(self, run: Run) -> None:
+        self.run = run
+        self.reporter.attach_run(run)
+        self.ckpt_coord = self._create_ckpt_coord(run)
+
+    def attach_dataloaders(self, train_dl=None, eval_dl=None, iter_mode=None) -> None:
+        self.train_dl = train_dl
+        self.eval_dl = eval_dl
+        iter_mode = iter_mode or self.cfg.iter_mode
+        self.step_runner.set_train_iter(self._init_train_iter(train_dl, iter_mode))
+
+    def get_runtime_info(self) -> dict[str, Any]:
+        return self.rt.to_dict()
+
+    # -------------------------------------------------------------------------
+    # PRIVATE — EVAL/CHECKPOINT ORCHESTRATION
+    # -------------------------------------------------------------------------
     def _run_eval_cycle(self) -> dict[str, Any]:
         if self.eval_dl is None:
             raise RuntimeError("Cannot evaluate because Trainer.eval_dl is None")
 
         # All-reduce eval metrics across GPUs (no-op single GPU)
-        eval_metrics = self.evaluate(self.eval_dl)
+        eval_metrics = self.evaluator.evaluate(self.eval_dl)
 
-        # Logging and Checkpointing (main process only)
-        ## Log eval metrics to trackers, if enabled
-        if self._tracking_enabled:
-            self._log_metrics({METRIC_CATS.eval: eval_metrics})
+        # Log eval metrics to trackers + console (gating handled by reporter)
+        self.reporter.log_metrics(
+            {METRIC_CATS.eval: eval_metrics}, self.state.step_idx
+        )
+        self.reporter.log_eval_console(self.state.step_idx, eval_metrics)
 
-        ## Report eval metrics to console
-        if self._console_logging_enabled:
-            self.logger.log_eval_step(
-                step=self.step_idx,
-                nll=eval_metrics["nll"],
-                ppl=eval_metrics["ppl"],
-                tokens=eval_metrics["tokens"],
-            )
+        # Upload metrics/ so the run can be followed from R2 while it trains
+        self.reporter.push_metrics()
 
-        ## Check for new best checkpoint based on eval nll improvement beyond tolerance threshold
-        if (self._checkpointing_enabled) and (
-            eval_metrics["nll"]
-            < self.best_eval_nll - self.cfg.best_eval_nll_tol
-        ):
-            if self._console_logging_enabled:
-                self.logger.log_checkpoint(
-                    f"New best checkpoint at step {self.step_idx}"
+        # New best checkpoint based on eval nll improvement beyond tolerance
+        if self.ckpt_coord is not None:
+            improved = self.ckpt_coord.maybe_save_best(self.state, eval_metrics["nll"])
+            if improved:
+                self.reporter.log_checkpoint_console(
+                    f"New best checkpoint at step {self.state.step_idx}"
                 )
-            self.best_eval_nll = eval_metrics["nll"]
-            self.best_step_idx = self.step_idx
-            self.save_checkpoint(
-                CKPT_FILES.best_ckpt,
-                resume_step_idx=self.step_idx+1,
-                log_step_idx=self.step_idx,
-            )
-            # NOTE: resuming from this checkpoint should start at the next optimization step
+                # NOTE: resuming from the best checkpoint starts at the next optimization step
 
         return eval_metrics
 
-    # POST-STEP PROCESSING METHODS
-    def _reduce_step_metrics(
-        self,
-        loss_sum,
-        tokens,
-        samples,
-    ) -> tuple[torch.Tensor, int, int]:
-        tokens = torch.tensor(tokens, device=self.device, dtype=torch.long)
-        samples = torch.tensor(samples, device=self.device, dtype=torch.long)
+    # -------------------------------------------------------------------------
+    # PRIVATE — INIT HELPERS
+    # -------------------------------------------------------------------------
+    def _create_ckpt_coord(self, run: Run | None) -> CheckpointCoordinator | None:
+        """Build a checkpoint coordinator bound to the active run's checkpoint dir.
 
-        apply_all_reduce_if_distributed(loss_sum)
-        apply_all_reduce_if_distributed(tokens)
-        apply_all_reduce_if_distributed(samples)
-
-        tokens = int(tokens.item())
-        samples = int(samples.item())
-
-        return loss_sum, tokens, samples
-
-    # METRIC_CATS/DIAGNOSTICS
-    def _compute_network_diagnostics(self):
-        return {
-            "grad_zero_frac": float(compute_grad_zero_frac(self.model)),
-            "grad_norm": (gn_pre := float(compute_grad_norm(self.model))),
-            "param_norm": (pn_pre := float(compute_param_norm(self.model))),
-            "grad_to_param_ratio": float(compute_grad_to_param_ratio(gn_pre, pn_pre)),
-        }
-
-    def _compute_system_diagnostics(self, tokens):
-        is_cuda = str(self.device).startswith("cuda")
-
-        # Peak GPU memory allocated (in GB)
-        metrics = {
-            "peak_alloc_gb": float(
-                torch.cuda.max_memory_allocated() / 1024**3 if is_cuda else 0.0
-            ),
-        }
-
-        # CUDA time (GPU compute only)
-        if self.cuda_timer is not None:
-            cuda_ms = self.cuda_timer.elapsed_ms()
-
-            if cuda_ms > 0:
-                cuda_tokens_per_sec_per_gpu = (tokens / self._world_size) / (
-                    cuda_ms / 1e3
-                )
-                cuda_tokens_per_sec = tokens / (cuda_ms / 1e3)
-            else:
-                cuda_tokens_per_sec_per_gpu = float("nan")
-                cuda_tokens_per_sec = float("nan")
-
-            metrics["cuda_step_ms"] = float(cuda_ms)
-            metrics["cuda_tokens_per_sec_per_gpu"] = float(cuda_tokens_per_sec_per_gpu)
-            metrics["cuda_tokens_per_sec"] = float(cuda_tokens_per_sec)
-
-        return metrics
-
-    def _compute_training_metrics(
-        self,
-        loss_sum: torch.Tensor,
-        tokens: int,
-    ) -> dict[str, Any]:
-        nll = float((loss_sum / max(1, tokens)).item())
-        ppl = math.exp(nll) if nll < 20 else float("inf")
-        wall_ms = (
-            self.wall_timer.elapsed_ms()
-            if self.wall_timer is not None
-            else float("nan")
-        )
-        tokens_per_sec_per_gpu = (
-            (tokens / self._world_size) / (wall_ms / 1e3)
-            if wall_ms > 0
-            else float("nan")
-        )
-        tokens_per_sec = tokens / (wall_ms / 1e3) if wall_ms > 0 else float("nan")
-
-        return {
-            "step": int(self.step_idx),
-            "loss_sum": float(loss_sum.item()),
-            "nll": nll,
-            "ppl": ppl,
-            "tokens": int(tokens),
-            "tokens_seen_total": int(self.tokens_seen_total),
-            "step_ms": float(wall_ms),
-            "tokens_per_sec": float(tokens_per_sec),
-            "tokens_per_gpu": int(
-                tokens / self._world_size
-            ),  # estimate of tokens processed per GPU for this step
-            "tokens_per_sec_per_gpu": float(tokens_per_sec_per_gpu),
-            "lr": float(self.optimizer.param_groups[0]["lr"]),
-        }
-
-    # INIT HELPERS 
-    def _create_ckpt_manager(self):
+        Returns None when checkpointing is disabled (no run, or non-main rank).
         """
-        Attach ckpt manager to the active run's checkpoint dir
-        """
-        return CheckpointManager(
-            self.run.checkpoints_dir,
+        if run is None or not self.rt.is_main:
+            return None
+        manager = CheckpointManager(
+            run.checkpoints_dir,
             self.raw_model,
-            self.optimizer,
-            self.scaler,
-            self.lr_scheduler,
+            optimizer=self.optimizer,
+            scaler=self.scaler,
             keep_last_n=self.cfg.keep_last_n,
+            protected_steps=self.cfg.ckpt_step_set,
         )
+        return CheckpointCoordinator(manager, self.cfg)
 
     def _init_train_iter(self, train_dl, iter_mode):
         if train_dl is None:

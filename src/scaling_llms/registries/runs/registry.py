@@ -33,10 +33,13 @@ class RunRegistry:
         *,
         metadata: RunMetadata,
         artifacts: RunArtifacts,
+        push_metrics_on_eval: bool = False,
     ):
         self.metadata = metadata
         self.artifacts = artifacts
         self.artifacts.ensure_root_dir()
+        # If True, runs from managed_run upload metrics/ after every eval (see Run.push_metrics)
+        self.push_metrics_on_eval = push_metrics_on_eval
 
     def get_runs_as_df(self, experiment_name: str | None = None) -> pd.DataFrame:
         qry = f"SELECT * FROM {self.metadata.table_name}"
@@ -258,6 +261,8 @@ class RunRegistry:
         # If sync hooks are configured and resume is True, 
         # it'll attempt to pull/sync artifacts from remote if needed
         run = self.create_run(identity, resume=resume, overwrite=overwrite)
+        if self.push_metrics_on_eval:
+            run.set_metrics_push_fn(lambda: self.artifacts.push_metrics(run.artifacts_dir))
 
         _safe_set(RunStatus.RUNNING.value)
         completed_successfully = False

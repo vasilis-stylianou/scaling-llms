@@ -24,3 +24,8 @@ __pycache__/
 # Dirs
 docs/
 notebooks/debug/
+tmp/
+
+# Temporary (to restore)
+configs/experiments/wikitext_103_ablations/
+configs/experiments/wikitext_103_ablations_v2/

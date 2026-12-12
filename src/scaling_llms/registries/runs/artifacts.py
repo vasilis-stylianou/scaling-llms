@@ -100,6 +100,12 @@ class RunArtifacts(Artifacts):
             relative_artifacts_path = self.get_relative_path(artifacts_dir.root)
             self.sync_hooks.push_local_to_remote(relative_artifacts_path)
 
+    def push_metrics(self, artifacts_dir: RunArtifactsDir) -> None:
+        """Upload only the run's metrics/ folder: small, so it's cheap to do mid-run."""
+        if self.sync_hooks is not None:
+            relative_metrics_path = self.get_relative_path(artifacts_dir.metrics)
+            self.sync_hooks.push_local_to_remote(relative_metrics_path)
+
     def pull_dir(self, artifacts_dir: RunArtifactsDir) -> None:
         if self.sync_hooks is not None:
             relative_artifacts_path = self.get_relative_path(artifacts_dir.root)

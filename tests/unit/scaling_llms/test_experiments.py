@@ -53,6 +53,7 @@ def dataloader_kwargs():
     return dict(
         seq_len=16,
         train_batch_size=8,
+        train_global_batch_size=16,  # 2 accumulation steps on a single process
         eval_batch_size=8,
         start_sample_idx=0,
         seed=42,
@@ -71,9 +72,8 @@ def gpt_hparams():
 @pytest.fixture
 def trainer_kwargs():
     return dict(
-        num_steps=3, 
+        num_steps=3,
         lr=3e-4,
-        accum_steps=2,
         lr_schedule="linear",
         enable_tb=True, 
         net_log_freq=2,
@@ -95,10 +95,16 @@ def test_experiment_runner_start(exp, dataset_kwargs, dataloader_kwargs, gpt_hpa
         trainer_kwargs=trainer_kwargs,
     )
     assert isinstance(trainer, Trainer)
+    assert trainer.state.step_idx == trainer_kwargs["num_steps"]
+
+    # accum_steps is derived from global batch / (micro batch * world_size)
+    assert trainer.cfg.accum_steps == (
+        dataloader_kwargs["train_global_batch_size"] // dataloader_kwargs["train_batch_size"]
+    )
 
     runs_df = exp.run_registry.get_runs_as_df(EXPERIMENT_NAME)
     row = runs_df.query(f"run_name == '{RUN_NAME}'").iloc[0]
-    assert row.device_name == trainer.cfg.device_name
+    assert row.device_name == trainer.rt.device_name
 
     # Check that the expected metadata and checkpoint files have been created in the run directory
     run = trainer.run
@@ -159,12 +165,12 @@ def test_experiment_runner_resume(exp, dataset_kwargs, dataloader_kwargs, gpt_hp
         ckpt_filename=CKPT_FILES.best_ckpt,
         max_steps=trainer_kwargs["num_steps"] + 1,
     )
-    assert resumed.step_idx == trainer_kwargs["num_steps"] + 1
+    assert resumed.state.step_idx == trainer_kwargs["num_steps"] + 1
 
     # Case 3: Now attempt to resume from last checkpoint but allow additional steps so it doesn't error out
     num_resume_steps = 2
     trainer_resumed = exp.resume(run_name=RUN_NAME, ckpt_filename=CKPT_FILES.last_ckpt, max_steps=trainer_kwargs["num_steps"] + num_resume_steps)
-    assert trainer_resumed.step_idx - trainer.step_idx == num_resume_steps
+    assert trainer_resumed.state.step_idx - trainer.state.step_idx == num_resume_steps
 
    
 def test_experiment_runner_start_from_checkpoint(exp, dataset_kwargs, dataloader_kwargs, gpt_hparams, trainer_kwargs):
@@ -187,7 +193,7 @@ def test_experiment_runner_start_from_checkpoint(exp, dataset_kwargs, dataloader
         ckpt_filename=CKPT_FILES.best_ckpt,
         max_steps=num_steps
     )
-    assert trainer2.step_idx == num_steps, "Trainer initialized from checkpoint did not reset step index correctly"
+    assert trainer2.state.step_idx == num_steps, "Trainer initialized from checkpoint did not reset step index correctly"
 
     # Now attempt to start a new run initialized from the same checkpoint 
     # but with a different sequence length which should raise an error
@@ -201,3 +207,55 @@ def test_experiment_runner_start_from_checkpoint(exp, dataset_kwargs, dataloader
             ckpt_run_name=RUN_NAME,
             ckpt_filename=CKPT_FILES.best_ckpt,
         )
+
+def test_init_trainer_seeds_model_init(monkeypatch, dataloader_kwargs, gpt_hparams):
+    """The model's initial weights depend only on TrainerConfig.seed, not on the global RNG state."""
+    import torch
+
+    import scaling_llms.experiments as experiments
+    from scaling_llms.data import DataLoaderConfig
+    from scaling_llms.trainer import TrainerConfig
+
+    vocab_size = 64
+    monkeypatch.setattr(
+        experiments,
+        "get_dataloaders",
+        lambda **kwargs: {"train": None, "eval": None, "info": {"vocab_size": vocab_size}},
+    )
+
+    def initial_weights(seed: int) -> dict[str, torch.Tensor]:
+        torch.manual_seed(torch.seed())  # scramble the global RNG between builds
+        trainer = experiments.init_trainer(
+            dataset_registry=None,
+            dataset_id=None,
+            dl_cfg=DataLoaderConfig(**dataloader_kwargs),
+            trainer_cfg=TrainerConfig(num_steps=1, device="cpu", seed=seed),
+            gpt_hparams=gpt_hparams,
+        )
+        return {k: v.detach().clone() for k, v in trainer.raw_model.state_dict().items()}
+
+    first, second, other_seed = initial_weights(0), initial_weights(0), initial_weights(1)
+    assert all(torch.equal(first[k], second[k]) for k in first)
+    assert any(not torch.equal(first[k], other_seed[k]) for k in first)
+
+
+def test_ignore_if_run_exists_skips_only_finished_runs():
+    """A cancelled/failed run is not silently skipped: branches from it would find no checkpoints."""
+    from types import SimpleNamespace
+
+    status = {"done": "SUCCEEDED", "cancelled": "CANCELLED", "failed": "FAILED"}
+    registry = SimpleNamespace(
+        run_exists=lambda identity: identity.run_name in status,
+        get_run_metadata=lambda identity: {"status": status[identity.run_name]},
+    )
+    runner = ExperimentRunner(exp_name="exp", run_registry=registry, dataset_registry=None)
+    start_kwargs = dict(dataset_kwargs={}, dataloader_kwargs={}, gpt_hparams={}, trainer_kwargs={},
+                        ignore_if_run_exists=True)
+
+    assert runner.start("done", **start_kwargs) is None
+    assert runner.branch("done", ckpt_run_name="parent", ignore_if_run_exists=True) is None
+    for run_name in ("cancelled", "failed"):
+        with pytest.raises(RuntimeError, match=status[run_name]):
+            runner.start(run_name, **start_kwargs)
+        with pytest.raises(RuntimeError, match=status[run_name]):
+            runner.branch(run_name, ckpt_run_name="parent", ignore_if_run_exists=True)

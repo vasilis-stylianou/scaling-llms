@@ -49,13 +49,15 @@ class MetricCategories:
 class CheckpointFileNames:
     best_ckpt: str = "best.pt"
     last_ckpt: str = "latest.pt"
-    trapezoidal_ckpt: str = "trapezoidal.pt"
+
+    def step_ckpt(self, step: int) -> str:
+        """Checkpoint saved after optimization step `step`; resuming starts at `step + 1`."""
+        return f"step_{int(step)}.pt"
 
     def as_list(self) -> list[str]:
         return [
             self.best_ckpt,
             self.last_ckpt,
-            self.trapezoidal_ckpt,
         ]
 
 

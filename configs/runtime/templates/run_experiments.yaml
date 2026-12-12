@@ -6,6 +6,9 @@ experiment_config:
 cleanup_after_sync:  
 # (bool) if true, delete local artifacts after each run syncs
 
+push_metrics_on_eval:
+# (bool) if true, upload each run's metrics/ to remote storage after every eval (default false)
+
 registries:
 # Configs for registries to use for runs and datasets metadata and artifacts management.
   database_url_env_name: DATABASE_URL
@@ -20,6 +23,8 @@ registries:
       remote_rclone_name: # (str) Name of the remote in rclone config for syncing run artifacts to remote storage
       remote_artifacts_root: # (str) Remote path for run artifacts
       global_args:  # (list) Global arguments for rclone
+      pull_mode: # (str) copy | sync (default sync). Use copy with push_metrics_on_eval: sync deletes local files missing remotely
+      pull_args: # (list) Extra rclone args for pulls, e.g. ["--update"] (keep local files that are newer)
 
   datasets:
     artifacts_root: # (str) Local path for dataset artifacts
