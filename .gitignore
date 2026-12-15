@@ -24,6 +24,7 @@ __pycache__/
 # Dirs
 docs/
 notebooks/debug/
+configs/experiments/trap_lr_sched_test/
 tmp/
 
 # Temporary (to restore)
