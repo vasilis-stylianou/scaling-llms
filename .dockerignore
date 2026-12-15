@@ -11,3 +11,6 @@ configs/
 tests/
 docs/
 notebooks/
+tmp/
+.pytest_cache/
+.vscode/

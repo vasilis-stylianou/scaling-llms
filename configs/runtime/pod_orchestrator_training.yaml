@@ -1,7 +1,7 @@
 # Create Pod Args
 pod_spec:
   name: training-pod
-  image_name: stylianouvasilis/scaling-llms:training-1
+  image_name: stylianouvasilis/scaling-llms:training-2
   gpu_type_id: NVIDIA A100-SXM4-80GB
   gpu_count: 1 
   container_disk_in_gb: 40 # ephemeral disk for container OS, software, etc.
